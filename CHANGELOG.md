@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.1] - 2026-12-07
+
+### Fixed (修复 Windows / Linux / macOS 多网卡环境下局域网地址与二维码误选虚拟网卡，fixes #15)
+
+- **问题背景**：`getLocalLanIp()` 此前仅精确匹配 `['en0', 'eth0', 'wlan0', 'Wi-Fi', 'en1', 'eth1']`，在 Windows（如 `以太网`、`WLAN`、`Wi-Fi 2`）及 Linux systemd 命名（如 `enp3s0`、`wlp2s0`）上会落回按系统枚举顺序取第一个私网 IP，导致 Hyper-V（`vEthernet (Default Switch)` / `172.20.x.x`）、WSL2、Docker 或移动热点（`本地连接*` / `192.168.137.x`）虚拟网卡排在物理网卡之前时，生成的局域网链接与二维码手机扫码后无法连通。
+- **跨平台局域网网卡打分排序（`src/auth/tailscale.ts`）**：
+  - 新增 `isLikelyVirtualInterface()`、`isLikelyPhysicalInterface()`、`scoreLanInterface()`、`rankLanCandidates()`、`selectBestLanIp()`，对所有非回环 IPv4 候选网卡统一打分排序；
+  - 优先物理网卡（支持中英文与带编号命名，大小写不敏感），对 Hyper-V / WSL / Docker / VMware / VirtualBox / VPN / 热点 / 蓝牙等虚拟网卡降权（不硬过滤，纯虚拟环境仍可兜底），并对 `192.168.137.x` 及 `.1` 宿主机网桥网关地址做低权重降权微调；
+  - `getAllNetworkIps()` 同步按推荐序输出并附带 `isVirtual` 标识。
+
+### Added (支持首选局域网网卡持久化与设置页/二维码一键切换)
+
+- **配置持久化与接口透传（`src/auth/token.ts`, `src/routes/api.ts`, `src/index.ts`）**：
+  - `SessionStoreOptions` 与 `~/.dsh/remote-mobile/settings.json` 新增 `preferredLanInterface` 字段（空字符串表示自动推荐），指定网卡断连时自动回退到打分最高的可用物理网卡；
+  - `GET /api/remote-mobile/status` 返回 `preferredLanInterface` 与排序后的 `networkIps`；
+  - `POST /api/remote-mobile/update-options` 支持即时切换 `preferredLanInterface`（无需重启），返回最新 `lanIp` 与 `networkIps`；启动控制台日志同步采用首选网卡。
+- **Web 设置页与二维码多网卡切换（`src/client/components/NetworkCard.jsx`, `QrPairingCard.jsx`, `MainSection.jsx`, `src/client/api.js`, `src/client/i18n.js`）**：
+  - 检测到多张局域网网卡（或已手动指定网卡）时，在「本地局域网接入」卡片及「局域网扫码」二维码上方提供网卡下拉选择器（支持「自动推荐」及各候选网卡，虚拟网卡标注 `[虚拟]` / `[Virtual]`），切换后即时刷新访问链接、二维码与复制直链。
+- **测试覆盖**：补充 `test/tailscale.test.js`（Windows 11 Hyper-V / ICS 复现场景、Linux systemd + Docker、macOS 多网卡、首选网卡覆盖与断连回退）、`test/settings-persistence.test.js` 与 `test/routes.test.js`。
+
+---
+
 ## [1.11.0] - 2026-11-20
 
 ### Added (无 GUI 服务器可用：`code` 获取配对码、`password` 设置长期密码)
