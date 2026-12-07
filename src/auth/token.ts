@@ -179,6 +179,9 @@ export function readPluginSettingsJson(filePath = SETTINGS_FILE): Partial<Sessio
     if (Array.isArray(data.trustedHosts)) {
       result.trustedHosts = data.trustedHosts.filter((h: any) => typeof h === 'string' && h.trim())
     }
+    if (typeof data.preferredLanInterface === 'string') {
+      result.preferredLanInterface = data.preferredLanInterface.trim()
+    }
     return result
   } catch {
     return {}
@@ -206,6 +209,7 @@ export function writePluginSettingsJson(options: SessionStoreOptions, filePath =
       proxyHost: options.proxyHost || '0.0.0.0',
       mode: options.mode === 'direct' ? 'direct' : 'proxy',
       trustedHosts: Array.isArray(options.trustedHosts) ? options.trustedHosts : [],
+      preferredLanInterface: typeof options.preferredLanInterface === 'string' ? options.preferredLanInterface.trim() : '',
     }
     writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 })
     renameSync(tmpPath, filePath)
@@ -278,6 +282,7 @@ export function resolveInitialStoreOptions(
     proxyHost: merged.proxyHost ?? '0.0.0.0',
     mode: merged.mode === 'direct' ? 'direct' : 'proxy',
     trustedHosts: Array.isArray(merged.trustedHosts) ? merged.trustedHosts : [],
+    preferredLanInterface: typeof merged.preferredLanInterface === 'string' ? merged.preferredLanInterface.trim() : '',
   }
 }
 
@@ -327,6 +332,7 @@ export interface SessionStoreOptions {
   proxyHost?: string       // 安全接入代理监听地址，默认 0.0.0.0
   mode?: 'proxy' | 'direct' // 运行模式：proxy 默认安全接入代理 / direct 直连核心（旧版或高级配置）
   trustedHosts?: string[]    // 静态受信任域名与主机白名单（如 Tailscale MagicDNS xxx.tailnet.ts.net）
+  preferredLanInterface?: string // 首选局域网网卡名称（空字符串表示自动打分推荐）
 }
 
 /**

@@ -66,6 +66,14 @@ export function updateProxyConfig(payload) {
   });
 }
 
+export function updatePreferredLanInterface(preferredLanInterface) {
+  return safeFetchJson(RM_API_BASE + 'update-options', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preferredLanInterface: preferredLanInterface }),
+  });
+}
+
 export function updateSecret(secret) {
   return safeFetchJson(RM_API_BASE + 'set-secret', {
     method: 'POST',

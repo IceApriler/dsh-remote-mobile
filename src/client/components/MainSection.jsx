@@ -5,6 +5,7 @@ import {
   updateBypassConfig,
   updateAdvancedSecurityOptions,
   updateProxyConfig,
+  updatePreferredLanInterface,
   updateSecret,
   clearSecretApi,
   revokeDeviceApi,
@@ -39,6 +40,8 @@ export function TailscaleMobileSection(props) {
   const [status, setStatus] = useState({
     tailscaleIp: '',
     lanIp: '',
+    preferredLanInterface: '',
+    networkIps: [],
     code: '',
     expiresAt: 0,
     hasSecret: false,
@@ -154,6 +157,8 @@ export function TailscaleMobileSection(props) {
           ...prev,
           tailscaleIp: data.tailscaleIp || '',
           lanIp: data.lanIp || '',
+          preferredLanInterface: data.preferredLanInterface || '',
+          networkIps: Array.isArray(data.networkIps) ? data.networkIps : [],
           hasSecret: data.hasSecret,
           allowTailscale: data.allowTailscale,
           allowLan: data.allowLan,
@@ -678,6 +683,44 @@ export function TailscaleMobileSection(props) {
         );
       });
   };
+
+  const changeLanInterface = useCallback(
+    (ifaceName) => {
+      const normalized = typeof ifaceName === 'string' ? ifaceName.trim() : '';
+      updatePreferredLanInterface(normalized)
+        .then((res) => {
+          if (res && res.success) {
+            setStatus((prev) => ({
+              ...prev,
+              preferredLanInterface: res.preferredLanInterface || '',
+              lanIp: res.lanIp || '',
+              networkIps: Array.isArray(res.networkIps) ? res.networkIps : prev.networkIps,
+            }));
+            showToast(
+              t(normalized ? 'lanInterfaceSavedToast' : 'lanInterfaceResetToast', currentLang),
+              'success',
+              2500
+            );
+          } else {
+            showToast(
+              (currentLang === 'en' ? 'Failed to switch interface: ' : '切换网卡失败：') +
+                ((res && res.reason) || ''),
+              'danger',
+              3000
+            );
+          }
+        })
+        .catch((err) => {
+          showToast(
+            (currentLang === 'en' ? 'Failed to switch interface: ' : '切换网卡失败：') +
+              (err?.message || err),
+            'danger',
+            3000
+          );
+        });
+    },
+    [currentLang, showToast]
+  );
 
   const copyDirectLink = () => {
     if (timeLeft <= 0) {
@@ -1262,6 +1305,7 @@ export function TailscaleMobileSection(props) {
           status={status}
           toggleTailscale={toggleTailscale}
           toggleLan={toggleLan}
+          changeLanInterface={changeLanInterface}
           copyText={copyText}
           lang={currentLang}
         />
@@ -1292,6 +1336,7 @@ export function TailscaleMobileSection(props) {
           setShowQr={setShowQr}
           selectedTab={selectedTab}
           setSelectedTab={updateQrTab}
+          changeLanInterface={changeLanInterface}
           generateQrSvg={generateQrSvg}
           refreshStatusAndCode={refreshStatusAndCode}
           copyDirectLink={copyDirectLink}

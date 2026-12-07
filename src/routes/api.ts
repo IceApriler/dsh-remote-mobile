@@ -90,9 +90,10 @@ export function createRoutes(
       path: '/api/remote-mobile/status',
       handler: async (_req: IncomingMessage, res: ServerResponse) => {
         const opts = store.getOptions()
+        const preferredLanInterface = opts.preferredLanInterface || ''
         const tsIp = getLocalTailscaleIp()
-        const lanIp = getLocalLanIp()
-        const ips = getAllNetworkIps()
+        const lanIp = getLocalLanIp(preferredLanInterface)
+        const ips = getAllNetworkIps(preferredLanInterface)
         const sessionStats = store.getSessionsList()
         const ipSecurityStats = store.getIpSecurityStats()
         const bridgeState = getPairingBridgeState()
@@ -105,6 +106,7 @@ export function createRoutes(
           locale: readGlobalLocale(),
           tailscaleIp: tsIp,
           lanIp,
+          preferredLanInterface,
           networkIps: ips,
           allowTailscale: opts.allowTailscale,
           allowLan: opts.allowLan,
@@ -263,6 +265,7 @@ export function createRoutes(
           proxyPort: number
           proxyHost: string
           trustedHosts: string[]
+          preferredLanInterface: string
         }> = {}
 
         if (body.mode !== undefined) {
@@ -321,6 +324,16 @@ export function createRoutes(
         if (typeof body.lockDurationMs === 'number' && body.lockDurationMs > 0) {
           updates.lockDurationMs = Math.floor(body.lockDurationMs)
         }
+        if (body.preferredLanInterface !== undefined) {
+          if (typeof body.preferredLanInterface !== 'string') {
+            return jsonResponse(res, 400, { success: false, reason: 'preferredLanInterface 必须是字符串' })
+          }
+          const ifaceName = body.preferredLanInterface.trim()
+          if (ifaceName.length > 128) {
+            return jsonResponse(res, 400, { success: false, reason: 'preferredLanInterface 长度不能超过 128 个字符' })
+          }
+          updates.preferredLanInterface = ifaceName
+        }
 
         const restartRequired =
           updates.mode !== undefined ||
@@ -330,6 +343,9 @@ export function createRoutes(
 
         store.updateOptions(updates)
         const opts = store.getOptions()
+        const preferredLanInterface = opts.preferredLanInterface || ''
+        const lanIp = getLocalLanIp(preferredLanInterface)
+        const networkIps = getAllNetworkIps(preferredLanInterface)
         jsonResponse(res, 200, {
           success: true,
           allowTailscale: opts.allowTailscale,
@@ -341,6 +357,9 @@ export function createRoutes(
           proxyPort: opts.proxyPort,
           proxyHost: opts.proxyHost,
           trustedHosts: opts.trustedHosts,
+          preferredLanInterface,
+          lanIp,
+          networkIps,
           activeMode: store.getActiveMode(),
           activePort: store.getActivePort(),
           restartRequired,

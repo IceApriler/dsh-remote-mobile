@@ -353,13 +353,13 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
         connectionBinding.tryAttach()
       }
 
+      const opts = store.getOptions()
       const tsIp = getLocalTailscaleIp()
-      const lanIp = getLocalLanIp()
+      const lanIp = getLocalLanIp(opts.preferredLanInterface)
       const activePort = store.getActivePort()
       const activeMode = store.getActiveMode()
       const corePort = store.getCorePort()
       const coreHost = detection.coreHost
-      const opts = store.getOptions()
       const proxyHost = opts.proxyHost ?? '0.0.0.0'
       const proxyStatus = store.getGatewayStatus()
 

@@ -5,13 +5,21 @@ import { t } from '../i18n.js';
 /**
  * 卡片 1: 网络接入地址与免密直连管理 (支持中英文国际化与高危醒目警示)
  */
-export function NetworkCard({ status, toggleTailscale, toggleLan, copyText, lang }) {
+export function NetworkCard({ status, toggleTailscale, toggleLan, changeLanInterface, copyText, lang }) {
   const tsHost = status.tailscaleIp || '100.x.y.z';
   const lanHost = status.lanIp || '127.0.0.1';
   const port = resolveAccessPort(status);
   const portReady = port !== null;
   const tailscaleAddress = portReady ? `http://${tsHost}:${port}` : null;
   const lanAddress = portReady ? `http://${lanHost}:${port}` : null;
+  const lanCandidates = Array.isArray(status.networkIps)
+    ? status.networkIps.filter((item) => item && item.isLan)
+    : [];
+  const preferredLanInterface = status.preferredLanInterface || '';
+  const hasPreferredMatch = preferredLanInterface
+    ? lanCandidates.some((item) => item.name === preferredLanInterface)
+    : true;
+  const showLanSelector = lanCandidates.length > 1 || Boolean(preferredLanInterface);
 
   return (
     <div
@@ -418,6 +426,71 @@ export function NetworkCard({ status, toggleTailscale, toggleLan, copyText, lang
             {t('copyUrlBtn', lang)}
           </button>
         </div>
+
+        {/* 多局域网网卡切换器（当检测到多张局域网网卡或用户已指定首选网卡时显示） */}
+        {showLanSelector && typeof changeLanInterface === 'function' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span
+                style={{
+                  fontSize: '12px',
+                  color: 'var(--dsw-alias-label-secondary, #888)',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {`${t('lanInterfaceLabel', lang)}:`}
+              </span>
+              <select
+                value={preferredLanInterface}
+                onChange={(e) => changeLanInterface(e.target.value)}
+                aria-label={t('lanInterfaceLabel', lang)}
+                style={{
+                  flex: 1,
+                  minWidth: '180px',
+                  padding: '5px 8px',
+                  borderRadius: '6px',
+                  fontSize: '12px',
+                  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.08))',
+                  color: 'var(--dsw-alias-label-primary, inherit)',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))',
+                  cursor: 'pointer',
+                  outline: 'none',
+                }}
+              >
+                <option value="">{t('lanInterfaceAuto', lang)}</option>
+                {preferredLanInterface && !hasPreferredMatch ? (
+                  <option value={preferredLanInterface}>{preferredLanInterface}</option>
+                ) : null}
+                {lanCandidates.map((item) => {
+                  const tag = item.isVirtual ? ` [${t('lanInterfaceVirtualTag', lang)}]` : '';
+                  return (
+                    <option key={`${item.name}-${item.ip}`} value={item.name}>
+                      {`${item.name} (${item.ip})${tag}`}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            {preferredLanInterface && !hasPreferredMatch ? (
+              <div
+                style={{
+                  fontSize: '11px',
+                  color: '#f59e0b',
+                  lineHeight: '1.4',
+                }}
+              >
+                {t('lanInterfaceMissingTip', lang, { name: preferredLanInterface })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* 🚨 局域网免密高危醒目警示横幅 */}
         <div

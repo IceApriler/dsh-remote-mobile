@@ -8,6 +8,7 @@ import { getPublicKeyPem } from '../lib/auth/crypto.js'
 import { StyleSnippetStore } from '../lib/styles/style-snippets.js'
 import { getLoginPageHtml } from '../lib/routes/login-page.js'
 import { markLocalOperatorRequest } from '../lib/auth/local-operator.js'
+import { setMockNetworkIps } from '../lib/auth/tailscale.js'
 
 function createMockReqRes({ method = 'GET', url = '/', headers = {}, body = null, socket = {}, localOperator = false } = {}) {
   const req = new EventEmitter()
@@ -473,6 +474,59 @@ test('API 路由处理器功能与安全集成测试 (api.ts)', async (t) => {
 
       // 确保路径替换正则中未退化为行注释 //auth
       assert.equal(scriptContent.includes('//auth'), false, '内联脚本中不应包含未转义的 //auth 行注释')
+    }
+  })
+
+  await t.test('preferredLanInterface 支持通过 update-options 即时切换、校验与 status 透传', async () => {
+    const store = new SessionStore({ devicesFile: '' })
+    const routes = createRoutes(store)
+    const statusRoute = routes.find((r) => r.path === '/api/remote-mobile/status' && r.method === 'GET')
+    const updateRoute = routes.find((r) => r.path === '/api/remote-mobile/update-options' && r.method === 'POST')
+
+    try {
+      setMockNetworkIps([
+        { name: 'vEthernet (Default Switch)', ip: '172.20.96.1', isTailscale: false, isLan: true },
+        { name: '以太网', ip: '192.168.1.6', isTailscale: false, isLan: true },
+        { name: 'WLAN', ip: '192.168.1.28', isTailscale: false, isLan: true },
+      ])
+
+      // 默认自动选择应避开 Hyper-V 虚拟网卡
+      const { req: sReq1, res: sRes1, getResponse: getS1 } = createMockReqRes({ method: 'GET', url: '/api/remote-mobile/status' })
+      await statusRoute.handler(sReq1, sRes1)
+      const s1 = getS1().json()
+      assert.equal(s1.lanIp, '192.168.1.6')
+      assert.equal(s1.preferredLanInterface, '')
+
+      // 切换到 WLAN，无需重启且立即返回新 lanIp
+      const { req: uReq1, res: uRes1, getResponse: getU1 } = createMockReqRes({
+        method: 'POST',
+        url: '/api/remote-mobile/update-options',
+        body: { preferredLanInterface: 'WLAN' },
+      })
+      await updateRoute.handler(uReq1, uRes1)
+      const u1 = getU1().json()
+      assert.equal(u1.success, true)
+      assert.equal(u1.preferredLanInterface, 'WLAN')
+      assert.equal(u1.lanIp, '192.168.1.28')
+      assert.equal(u1.restartRequired, false)
+
+      // status 同步体现切换结果
+      const { req: sReq2, res: sRes2, getResponse: getS2 } = createMockReqRes({ method: 'GET', url: '/api/remote-mobile/status' })
+      await statusRoute.handler(sReq2, sRes2)
+      const s2 = getS2().json()
+      assert.equal(s2.preferredLanInterface, 'WLAN')
+      assert.equal(s2.lanIp, '192.168.1.28')
+
+      // 非法类型返回 400
+      const { req: uReqBad, res: uResBad, getResponse: getUBad } = createMockReqRes({
+        method: 'POST',
+        url: '/api/remote-mobile/update-options',
+        body: { preferredLanInterface: 12345 },
+      })
+      await updateRoute.handler(uReqBad, uResBad)
+      assert.equal(getUBad().status, 400)
+    } finally {
+      setMockNetworkIps(null)
     }
   })
 })

@@ -181,5 +181,13 @@ test('插件配置持久化与旧版 settings.yaml 迁移 (settings-persistence)
     )
     assert.equal(explicit.secretHash, 'scrypt:explicit:highest')
     assert.equal(explicit.maxFailedAttempts, 99)
+
+    // 场景 4: preferredLanInterface 持久化读写
+    const withLanIface = resolveInitialStoreOptions(
+      {},
+      { preferredLanInterface: '以太网' },
+      {}
+    )
+    assert.equal(withLanIface.preferredLanInterface, '以太网')
   })
 })

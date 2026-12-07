@@ -15,6 +15,7 @@ export function QrPairingCard({
   setShowQr,
   selectedTab,
   setSelectedTab,
+  changeLanInterface,
   generateQrSvg,
   refreshStatusAndCode,
   copyDirectLink,
@@ -24,6 +25,17 @@ export function QrPairingCard({
   const portReady = port !== null;
   const proxyUnavailable = status?.proxy?.mode === 'proxy' && status.proxy.running === false;
   const isExpired = timeLeft <= 0;
+  const lanCandidates = Array.isArray(status.networkIps)
+    ? status.networkIps.filter((item) => item && item.isLan)
+    : [];
+  const preferredLanInterface = status.preferredLanInterface || '';
+  const hasPreferredMatch = preferredLanInterface
+    ? lanCandidates.some((item) => item.name === preferredLanInterface)
+    : true;
+  const showQrLanSelector =
+    selectedTab === 'lan' &&
+    typeof changeLanInterface === 'function' &&
+    (lanCandidates.length > 1 || Boolean(preferredLanInterface));
   const currentHost =
     selectedTab === 'lan' && status.lanIp
       ? status.lanIp
@@ -186,6 +198,39 @@ export function QrPairingCard({
               {`🏠 ${t('switchLanTab', lang)}`}
             </button>
           </div>
+
+          {/* 局域网多网卡快捷切换（扫码打不开时可直接切换物理网卡并即时重绘二维码） */}
+          {showQrLanSelector ? (
+            <select
+              value={preferredLanInterface}
+              onChange={(e) => changeLanInterface(e.target.value)}
+              aria-label={t('lanInterfaceLabel', lang)}
+              style={{
+                width: '100%',
+                padding: '5px 8px',
+                borderRadius: '6px',
+                fontSize: '11px',
+                background: 'var(--dsw-alias-bg-layer-1, rgba(0,0,0,0.12))',
+                color: 'var(--dsw-alias-label-primary, inherit)',
+                border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22))',
+                cursor: 'pointer',
+                outline: 'none',
+              }}
+            >
+              <option value="">{t('lanInterfaceAuto', lang)}</option>
+              {preferredLanInterface && !hasPreferredMatch ? (
+                <option value={preferredLanInterface}>{preferredLanInterface}</option>
+              ) : null}
+              {lanCandidates.map((item) => {
+                const tag = item.isVirtual ? ` [${t('lanInterfaceVirtualTag', lang)}]` : '';
+                return (
+                  <option key={`${item.name}-${item.ip}`} value={item.name}>
+                    {`${item.name} (${item.ip})${tag}`}
+                  </option>
+                );
+              })}
+            </select>
+          ) : null}
 
           {/* 二维码本体 */}
           <div
