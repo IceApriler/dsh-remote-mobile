@@ -54,6 +54,8 @@ export interface WebRoute {
   kind: 'exact' | 'prefix'
   /** 旧版 DSH 使用；DSH 0.2.1+ 的 WebServer 不按 method 分派。 */
   method?: 'GET' | 'POST'
+  /** DSH 0.2.3+ WebServer 路由准入策略；缺省由 registerWebRoutes 统一声明为 anonymous，由插件门禁自行鉴权。 */
+  auth?: 'anonymous' | 'required' | 'deny'
   path: string
   handler: (req: IncomingMessage, res: ServerResponse) => unknown
 }

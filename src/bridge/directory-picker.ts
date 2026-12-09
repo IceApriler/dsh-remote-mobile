@@ -63,6 +63,8 @@ export interface DirectoryPickerRuntimeInspection {
   browseActive: boolean
   /** 运行时中 `auto` 目录选择器是否仍处于启用状态 */
   autoActive: boolean
+  /** 运行时中 `ui-directory-picker-browse` 是否已激活（DSH 0.2.3+ web-app bundle 默认自带） */
+  uiBrowseActive?: boolean
 }
 
 export interface DirectoryPickerStatus {
@@ -412,6 +414,7 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
       detected: true,
       browseActive: hostBrowseActive && uiBrowseActive && !autoActive,
       autoActive,
+      uiBrowseActive,
     }
   } catch {
     return { detected: false, browseActive: false, autoActive: false }
@@ -427,9 +430,21 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
  *    不重复插入，仅补充缺失的那一项（若原项被设为 `disabled: true` 则移除禁用标记）；
  * 3. 若三项均已就绪，原样返回，`changed: false`。
  */
-export function applyDirectoryPickerBrowsePatch(rawContent: string): { content: string; changed: boolean } {
+export interface ApplyDirectoryPickerPatchOptions {
+  /** 运行时宿主 bundle 已内置 ui-directory-picker-browse 时跳过插入，避免与官方重复 */
+  skipUiBrowse?: boolean
+}
+
+export function applyDirectoryPickerBrowsePatch(
+  rawContent: string,
+  options: ApplyDirectoryPickerPatchOptions = {}
+): { content: string; changed: boolean } {
+  const skipUiBrowse = Boolean(options.skipUiBrowse)
   const initialInspection = inspectDirectoryPickerPatchContent(rawContent)
-  if (initialInspection.configured) {
+  const alreadyConfigured = skipUiBrowse
+    ? initialInspection.autoDisabled && initialInspection.hostBrowseInserted
+    : initialInspection.configured
+  if (alreadyConfigured) {
     return { content: rawContent, changed: false }
   }
 
@@ -481,7 +496,7 @@ export function applyDirectoryPickerBrowsePatch(rawContent: string): { content: 
 
   const needAuto = !autoHandledInPlace && !afterInPlace.autoDisabled
   const needHostBrowse = !afterInPlace.hostBrowseInserted
-  const needUiBrowse = !afterInPlace.uiBrowseInserted
+  const needUiBrowse = !skipUiBrowse && !afterInPlace.uiBrowseInserted
 
   const appendLines: string[] = []
   const hasHeaderComment = intermediate.includes('dsh-host-directory-picker-auto') ||
@@ -663,17 +678,23 @@ export function getDirectoryPickerStatus(customPatchPath?: string): DirectoryPic
   const patchInfo = inspectDirectoryPickerPatchContent(rawContent)
   const runtimeInfo = inspectRuntimeDirectoryPicker()
   const isLoopback = boundIsLoopbackCore()
+  // DSH 0.2.3+ web-app bundle 已默认内置 ui-directory-picker-browse，无需在 patch 中重复声明
+  const uiBrowseBuiltIn = Boolean(runtimeInfo.detected && runtimeInfo.uiBrowseActive && !patchInfo.uiBrowseInserted)
+  const patchEnabled = uiBrowseBuiltIn
+    ? patchInfo.autoDisabled && patchInfo.hostBrowseInserted
+    : patchInfo.configured
+  const patchPartial = !patchEnabled && (patchInfo.autoDisabled || patchInfo.hostBrowseInserted || patchInfo.uiBrowseInserted)
 
   // 若运行时 loader 可探测到目录选择器条目，则以 loader 实际状态为准；否则以配置文件状态为准
-  const runtimeActive = runtimeInfo.detected ? runtimeInfo.browseActive : patchInfo.configured
-  const restartRequired = runtimeInfo.detected ? patchInfo.configured !== runtimeInfo.browseActive : false
+  const runtimeActive = runtimeInfo.detected ? runtimeInfo.browseActive : patchEnabled
+  const restartRequired = runtimeInfo.detected ? patchEnabled !== runtimeInfo.browseActive : false
 
   // 当核心绑定在本地回环（如默认 proxy 模式）且既未在配置中开启 browse、运行时也未激活 browse 时，展示醒目提醒
-  const needsWarning = isLoopback && !patchInfo.configured && !runtimeActive
+  const needsWarning = isLoopback && !patchEnabled && !runtimeActive
 
   return {
-    patchEnabled: patchInfo.configured,
-    patchPartial: patchInfo.partial,
+    patchEnabled,
+    patchPartial,
     runtimeActive,
     restartRequired,
     needsWarning,
@@ -694,7 +715,11 @@ export function enableDirectoryPickerBrowse(customPatchPath?: string): Directory
     }
   } catch {}
 
-  const { content, changed } = applyDirectoryPickerBrowsePatch(rawContent)
+  const runtimeInfo = inspectRuntimeDirectoryPicker()
+  const patchInfo = inspectDirectoryPickerPatchContent(rawContent)
+  const skipUiBrowse = Boolean(runtimeInfo.detected && runtimeInfo.uiBrowseActive && !patchInfo.uiBrowseInserted)
+
+  const { content, changed } = applyDirectoryPickerBrowsePatch(rawContent, { skipUiBrowse })
   if (changed || !existsSync(patchFilePath)) {
     atomicWritePatchFile(patchFilePath, content)
   }

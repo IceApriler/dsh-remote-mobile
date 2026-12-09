@@ -45,7 +45,12 @@ import {
   getAllNetworkIps,
 } from '../auth/tailscale.js'
 import { markLocalOperatorRequest, clearLocalOperatorRequest } from '../auth/local-operator.js'
-import { getGatewaySecret, safeCompareSecret } from '../gateway/secret.js'
+import {
+  ADMISSION_HEADER_NAME,
+  getGatewaySecret,
+  getAdmissionSecret,
+  safeCompareSecret,
+} from '../gateway/secret.js'
 import {
   extractBareHostname,
   extractPortString,
@@ -301,7 +306,16 @@ export const MOBILE_DISMISS_SNIPPET = `
   var sidebarSelector = '[class*="_sidebarCol"]';
 
   function webUiOwnsDrawer() {
-    return !!document.querySelector('style[data-dsh-compat="responsive"]');
+    if (document.querySelector('style[data-dsh-compat="responsive"]')) return true;
+    // DSH 0.2.3+ 官方 ui-sidebar 在 <768px 视口下已原生提供抽屉与点击蒙层收起，自动让位避免重复触发
+    if (
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 767px)').matches &&
+      document.querySelector('[data-sidebar-scrollport]')
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function findToggle(frame) {
@@ -439,6 +453,10 @@ export function patchHttpServerWithVirtualizer(
   server.removeAllListeners('request')
 
   server.on('request', (req: IncomingMessage, res: ServerResponse) => {
+    // -1. 入口处立即保存并剥离内部放行凭证头，防止任何外部客户端伪造
+    const incomingAdmittedHeader = req.headers[ADMISSION_HEADER_NAME]
+    delete req.headers[ADMISSION_HEADER_NAME]
+
     // 0. 移动端判定（UA）与样式片段收集。
     // 样式注入与 UA 无关：collectCss() 产出按【视口宽度档】包装的 CSS
     // （mobileEnabled → @media (max-width:900px) 窄屏生效；pcEnabled → @media (min-width:901px) 宽屏生效），
@@ -610,6 +628,24 @@ export function patchHttpServerWithVirtualizer(
       // 消费完毕后立即抹除内部私密密钥头，防止向下游泄露
       delete req.headers['x-dsh-gateway-secret']
 
+      // 为新版 DSH (0.2.3-alpha.4+) 的 connection.authentication 提供进程内不可伪造的放行凭证。
+      // 仅对已通过门禁认证的请求（loopback / token / bypass-*）下发，严格排除未登录的 public 路径：
+      // - 经由受信网关转发时，以网关校验后携带的 admissionSecret 为准（网关不会对 public 路径注入该头）；
+      // - 直连底座时（本机回环或 direct 模式），以本层 gateMiddleware 的放行类型为准。
+      const admissionSecret = getAdmissionSecret(server)
+      const gateResult = (req as any).__dsh_rm_gate_result
+      if (admissionSecret) {
+        const shouldAdmit = trustedGateway
+          ? safeCompareSecret(incomingAdmittedHeader, admissionSecret)
+          : gateResult === 'loopback' ||
+            gateResult === 'token' ||
+            gateResult === 'bypass-tailscale' ||
+            gateResult === 'bypass-lan'
+        if (shouldAdmit) {
+          req.headers[ADMISSION_HEADER_NAME] = admissionSecret
+        }
+      }
+
       // 仅对外部直连、受信网关转发或同机反向代理流量注入标准转发头；
       // 纯本机回环直连请求严禁注入 x-forwarded-for / x-real-ip / x-forwarded-host，
       // 避免触发下游 loopback-only 生态插件（如 dsh-session-archive）的代理拦截误判（403）。
@@ -690,18 +726,28 @@ export function patchHttpServerWithVirtualizer(
 
   // WebSocket Upgrade 不经过上面的 request 监听器；同样需要在校验网关 Secret 后打受信标记，
   // 否则网关转发的 WS 会因为 X-Forwarded-* 被误判为同机反代，从而在底座再次要求 token。
+  // 同时为新版 DSH (0.2.3-alpha.4+) 的 connection.authentication 注入内部放行凭证。
   server.prependListener('upgrade', (req: IncomingMessage) => {
+    const incomingAdmittedHeader = req.headers[ADMISSION_HEADER_NAME]
+    delete req.headers[ADMISSION_HEADER_NAME]
     try {
       const upgradeSocketIp = getPhysicalSocketIp(req)
       const upgradeIsLoopback = upgradeSocketIp === '127.0.0.1' || upgradeSocketIp === '::1'
       const upgradeSecret = getGatewaySecret(server)
-      if (
+      const admissionSecret = getAdmissionSecret(server)
+      const trustedGatewayUpgrade =
         upgradeIsLoopback &&
-        upgradeSecret &&
+        Boolean(upgradeSecret) &&
         safeCompareSecret(req.headers['x-dsh-gateway-secret'], upgradeSecret)
-      ) {
+
+      if (trustedGatewayUpgrade) {
         ;(req as any).__dsh_rm_trusted_gateway__ = true
         delete req.headers['x-dsh-gateway-secret']
+        if (admissionSecret && safeCompareSecret(incomingAdmittedHeader, admissionSecret)) {
+          req.headers[ADMISSION_HEADER_NAME] = admissionSecret
+        }
+      } else if (admissionSecret && isRequestAuthorizedByGate(req, _store)) {
+        req.headers[ADMISSION_HEADER_NAME] = admissionSecret
       }
     } catch {}
   })
@@ -1046,22 +1092,132 @@ export function isRequestAuthorizedByGate(req: any, store: SessionStore): boolea
 }
 
 /**
- * 透明接管 DSH 官方底座的 Token 鉴权服务 (connection.browserAuth & connection.requestRejection)
- *
- * 【设计职责】
- * 官方新版在底座硬编码了临时进程 Token（dsh web: http://.../?token=xxxx）以及基于签名 Cookie 的
- * 全链路 RPC/WebSocket 401 阻断。对于已安装本插件的用户而言，两层鉴权导致体验严重割裂且使手机书签失效。
- * 本函数对底层 connection 服务实施透明短路代理：
- * 1. 凡通过本插件门禁（本机、Tailscale/LAN 免密直连、已扫码配对/长期密码认证）的请求，底座鉴权全链路放行；
- * 2. 彻底消除进程重启后移动端遭遇官方 401 的痛点，对外提供唯一定制化移动端门禁体系；
- * 3. 未授权外部请求保持官方与插件原本拦截逻辑，且保留官方原生合法 token 的交换能力。
+ * 从 Fetch Headers 或 Node IncomingHttpHeaders 中精准读取请求头值
+ */
+function readCompatHeader(headers: any, name: string): string | undefined {
+  if (!headers) return undefined
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    const val = headers.get(name)
+    return val === null ? undefined : val
+  }
+  const lower = name.toLowerCase()
+  const raw = headers[lower] ?? headers[name]
+  if (Array.isArray(raw)) return typeof raw[0] === 'string' ? raw[0] : undefined
+  return typeof raw === 'string' ? raw : undefined
+}
+
+/**
+ * 新版 DSH (0.2.3-alpha.4+) connection.authentication 提供者请求判定：
+ * 1. 优先校验由本插件入口门禁（HTTP request / WS upgrade）写入的进程内放行凭证头
+ *    x-dsh-rm-admitted（Fetch Request 会保留该头，解决 readRoot 丢失 socket 的问题）；
+ * 2. 兜底校验请求头中携带的本插件会话 Cookie / Authorization Bearer Token。
+ */
+export function isRequestAdmittedByProvider(
+  request: any,
+  store: SessionStore,
+  server?: any
+): boolean {
+  if (!request || !request.headers) return false
+
+  const admissionSecret = getAdmissionSecret(server)
+  if (admissionSecret) {
+    const candidate = readCompatHeader(request.headers, ADMISSION_HEADER_NAME)
+    if (safeCompareSecret(candidate, admissionSecret)) {
+      return true
+    }
+  }
+
+  // 兜底：直接验证本插件颁发的长效会话 Token（兼容无 socket 的 Fetch Request 场景）
+  const cookieHeader = readCompatHeader(request.headers, 'cookie')
+  const authHeader = readCompatHeader(request.headers, 'authorization')
+  const normalizedReq: any = {
+    headers: {
+      cookie: cookieHeader,
+      authorization: authHeader,
+    },
+    url: typeof request.url === 'string' ? request.url : '',
+  }
+  const token = store.extractTokenFromRequest(normalizedReq)
+  if (token) {
+    const realIp = readCompatHeader(request.headers, 'x-dsh-real-ip') || '127.0.0.1'
+    if (store.validateToken(token, realIp)) {
+      return true
+    }
+  }
+
+  return false
+}
+
+export interface TakeOverConnectionAuthOptions {
+  /** 关联的底座 http.Server 实例（用于精确匹配 WeakMap 中的内部放行凭证） */
+  server?: any
+}
+
+/**
+ * 透明接管 DSH 官方底座的 Token 鉴权服务：
+ * - 新版 DSH (0.2.3-alpha.4+)：通过标准 connection.authentication.register() 注册认证提供者，
+ *   由 connection.createPeer({ principal: { kind: 'owner' } }) 创建归属 Peer，零 monkey-patch；
+ * - 旧版 DSH (0.1.7 ~ 0.2.2)：回退至透明代理 connection.browserAuth / requestRejection / authorizeIndex / authorizeConnect。
  *
  * @param connection - DSH 底座提供的 connection 服务实例
  * @param store - 会话与配置管理器实例
+ * @param options - 可选参数（如关联底座 server 实例）
  */
-export function takeOverConnectionAuth(connection: any, store: SessionStore): void {
+export function takeOverConnectionAuth(
+  connection: any,
+  store: SessionStore,
+  options: TakeOverConnectionAuthOptions = {}
+): void {
   if (!connection || connection.__dsh_rm_auth_takeover__) return
+
+  // === 新版路径：DSH 0.2.3-alpha.4+ 标准 ConnectionAuthentication 提供者 ===
+  const hasV2Authentication =
+    connection.authentication &&
+    typeof connection.authentication.register === 'function' &&
+    typeof connection.createPeer === 'function'
+
+  if (hasV2Authentication) {
+    const peer = connection.createPeer({ principal: { kind: 'owner' } })
+    const unregisterProvider = connection.authentication.register({
+      authenticate: (request: any) => {
+        if (!request || request.signal?.aborted || request.socket?.destroyed) return undefined
+        if (peer?.signal?.aborted) return undefined
+        if (isRequestAdmittedByProvider(request, store, options.server)) {
+          return peer
+        }
+        return undefined
+      },
+    })
+
+    connection.__dsh_rm_auth_takeover__ = true
+    connection.__dsh_rm_auth_mode__ = 'provider'
+    connection.__dsh_rm_auth_dispose__ = () => {
+      try {
+        if (typeof unregisterProvider === 'function') {
+          const maybePromise = unregisterProvider()
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {})
+          }
+        }
+      } catch {}
+      try {
+        if (typeof peer?.dispose === 'function') {
+          const maybePromise = peer.dispose()
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {})
+          }
+        }
+      } catch {}
+      delete connection.__dsh_rm_auth_takeover__
+      delete connection.__dsh_rm_auth_mode__
+      delete connection.__dsh_rm_auth_dispose__
+    }
+    return
+  }
+
+  // === 旧版路径：DSH 0.1.7 ~ 0.2.2 monkey-patch 兼容 ===
   connection.__dsh_rm_auth_takeover__ = true
+  connection.__dsh_rm_auth_mode__ = 'legacy'
 
   // 1. 接管底层统一的 browserAuth.isAuthenticated (供各类 RPC/WebSocket 与内部检查调用)
   if (connection.browserAuth && typeof connection.browserAuth.isAuthenticated === 'function') {
@@ -1236,6 +1392,8 @@ export interface ConnectionAuthBindingOptions {
   retryWindowMs?: number
   /** 轮询间隔（毫秒，默认 500） */
   retryIntervalMs?: number
+  /** 关联的底座 http.Server 实例（用于精确读取内部放行凭证） */
+  server?: any
   /** 某一次尝试成功接管时的回调（每次插件生命周期最多触发一次） */
   onAttached?: (connection: any) => void
 }
@@ -1291,6 +1449,7 @@ export function bindConnectionAuth(
       : 500
 
   let attached = false
+  let attachedConnection: any = null
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | null = null
   const deadline = Date.now() + retryWindowMs
@@ -1332,13 +1491,14 @@ export function bindConnectionAuth(
     }
     let tookOver = false
     try {
-      takeOverConnectionAuth(connection, store)
+      takeOverConnectionAuth(connection, store, { server: options.server })
       tookOver = Boolean((connection as any).__dsh_rm_auth_takeover__)
     } catch {
       tookOver = false
     }
     if (tookOver) {
       attached = true
+      attachedConnection = connection
       clearTimer()
       try {
         options.onAttached?.(connection)
@@ -1431,6 +1591,12 @@ export function bindConnectionAuth(
     dispose: () => {
       disposed = true
       clearTimer()
+      if (attachedConnection && typeof attachedConnection.__dsh_rm_auth_dispose__ === 'function') {
+        try {
+          attachedConnection.__dsh_rm_auth_dispose__()
+        } catch {}
+      }
+      attachedConnection = null
       for (const off of unsubscribers.splice(0)) {
         try {
           off()

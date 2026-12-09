@@ -32,7 +32,14 @@ import { bindDirectoryPickerRuntime, getDirectoryPickerStatus } from './bridge/d
 import { ensureCliLauncher, describeCliLauncher, isCliLauncherTestEnvironment } from './cli/launcher.js'
 import { detectServerMode } from './gateway/detector.js'
 import { GatewayServer } from './gateway/server.js'
-import { generateGatewaySecret, setGatewaySecret, clearGatewaySecret } from './gateway/secret.js'
+import {
+  generateGatewaySecret,
+  setGatewaySecret,
+  clearGatewaySecret,
+  generateAdmissionSecret,
+  setAdmissionSecret,
+  clearAdmissionSecret,
+} from './gateway/secret.js'
 
 // 该 hook 必须在模块顶层注册，才能捕获 webserver 在插件 apply 前的启动失败。
 installStartupFailureHint()
@@ -123,10 +130,12 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
     ? { ok: false, reason: 'test' }
     : ensureCliLauncher()
 
-  // 为本次插件生命周期生成高强度握手 Secret，并绑定到底座 Server
+  // 为本次插件生命周期生成高强度握手 Secret 与内部门禁放行凭证，并绑定到底座 Server
   const gatewaySecret = generateGatewaySecret()
+  const admissionSecret = generateAdmissionSecret()
   if (ctx.webServer?.server) {
     setGatewaySecret(ctx.webServer.server, gatewaySecret)
+    setAdmissionSecret(ctx.webServer.server, admissionSecret)
   }
 
   // 2. 接入 DSH Settings 服务 (命名空间: dsh-remote-mobile)
@@ -177,9 +186,14 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
   }
 
   const connectionBinding = bindConnectionAuth(ctx, store, {
-    onAttached: () => {
+    server: ctx.webServer?.server,
+    onAttached: (connection: any) => {
       clearAttachWait()
-      ctx.logger?.info?.('[dsh-remote-mobile] 官方 connection 鉴权服务已接管（官方临时 Token 401 阻断已短路）')
+      const modeText =
+        connection?.__dsh_rm_auth_mode__ === 'provider'
+          ? '官方 connection.authentication 认证提供者已注册'
+          : '官方 connection 鉴权服务已接管（官方临时 Token 401 阻断已短路）'
+      ctx.logger?.info?.(`[dsh-remote-mobile] ${modeText}`)
     },
   })
 
@@ -248,6 +262,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
     gatewayReadyPromise = gatewayServer.start().then(({ port }) => {
       if (gatewayServer?.getServer()) {
         setGatewaySecret(gatewayServer.getServer(), gatewaySecret)
+        setAdmissionSecret(gatewayServer.getServer(), admissionSecret)
       }
       store.setActiveGatewayInfo('proxy', port, detection.corePort, true)
       syncTrustedHosts()
@@ -281,6 +296,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
     }
     if (gatewayServer) {
       clearGatewaySecret(gatewayServer.getServer())
+      clearAdmissionSecret(gatewayServer.getServer())
       gatewayServer.close().catch(() => {})
     }
     const webServer =
@@ -288,6 +304,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
       (ctx as any).webServer
     if (webServer?.server) {
       clearGatewaySecret(webServer.server)
+      clearAdmissionSecret(webServer.server)
     }
     // 解绑 connection 就绪监听与轮询定时器，避免热重载后残留句柄
     clearAttachWait()
@@ -330,6 +347,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
       const webServer = (typeof ctx.get === 'function' ? ctx.get('webServer') : undefined) || ctx.webServer
       if (webServer?.server) {
         setGatewaySecret(webServer.server, gatewaySecret)
+        setAdmissionSecret(webServer.server, admissionSecret)
         patchHttpServerWithVirtualizer(webServer.server, gateMiddleware, store, styleStore)
         mountIndexInjections(ctx, styleStore)
       }

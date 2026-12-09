@@ -57,6 +57,10 @@ test('DSH 路由契约与生命周期测试', async (t) => {
 
     assert.equal(webServer.exact.size, 19)
     assert.equal(webServer.prefixes.size, 0)
+    // DSH 0.2.3+ WebServer 路由默认 auth='required'，插件路由必须显式声明 auth='anonymous' 交由插件门禁鉴权
+    for (const registered of webServer.exact.values()) {
+      assert.equal(registered.auth, 'anonymous')
+    }
 
     ctx.dispose()
 

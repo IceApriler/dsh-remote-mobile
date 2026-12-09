@@ -19,6 +19,7 @@ export function registerWebRoutes(ctx: any, routes: WebRoute[]): void {
         const dispose = webServer.register({
           ...route,
           kind: route.kind ?? 'exact',
+          auth: route.auth ?? 'anonymous',
         })
         if (typeof dispose === 'function') {
           disposers.push(dispose)

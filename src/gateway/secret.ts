@@ -13,10 +13,23 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 let globalActiveSecret = ''
 const serverSecretMap = new WeakMap<any, string>()
 
+/** 内部门禁放行凭证请求头名（仅限进程内通信，入口处强制剥离外部伪造值） */
+export const ADMISSION_HEADER_NAME = 'x-dsh-rm-admitted'
+
+let globalActiveAdmissionSecret = ''
+const serverAdmissionSecretMap = new WeakMap<any, string>()
+
 /**
  * 生成 32 字节高强度密码学随机密钥
  */
 export function generateGatewaySecret(): string {
+  return randomBytes(32).toString('hex')
+}
+
+/**
+ * 生成 32 字节内部门禁放行凭证（与网关隧道密钥隔离，仅授予已通过门禁认证的请求）
+ */
+export function generateAdmissionSecret(): string {
   return randomBytes(32).toString('hex')
 }
 
@@ -52,6 +65,40 @@ export function clearGatewaySecret(serverOrKey?: any): void {
     serverSecretMap.delete(serverOrKey)
   }
   globalActiveSecret = ''
+}
+
+/**
+ * 设置内部门禁放行凭证
+ * @param serverOrKey - 关联的 Server 实例（可选）
+ * @param secret - 放行凭证字符串
+ */
+export function setAdmissionSecret(serverOrKey: any, secret: string): void {
+  globalActiveAdmissionSecret = secret
+  if (serverOrKey && (typeof serverOrKey === 'object' || typeof serverOrKey === 'function')) {
+    serverAdmissionSecretMap.set(serverOrKey, secret)
+  }
+}
+
+/**
+ * 获取当前有效的内部门禁放行凭证
+ * @param serverOrKey - 关联的 Server 实例（可选）
+ */
+export function getAdmissionSecret(serverOrKey?: any): string {
+  if (serverOrKey && (typeof serverOrKey === 'object' || typeof serverOrKey === 'function')) {
+    const bound = serverAdmissionSecretMap.get(serverOrKey)
+    if (bound) return bound
+  }
+  return globalActiveAdmissionSecret
+}
+
+/**
+ * 清除内部门禁放行凭证
+ */
+export function clearAdmissionSecret(serverOrKey?: any): void {
+  if (serverOrKey && (typeof serverOrKey === 'object' || typeof serverOrKey === 'function')) {
+    serverAdmissionSecretMap.delete(serverOrKey)
+  }
+  globalActiveAdmissionSecret = ''
 }
 
 /**

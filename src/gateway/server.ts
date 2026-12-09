@@ -20,7 +20,7 @@ import {
   getRequestProtocol,
   isLoopbackRequest,
 } from '../auth/gate.js'
-import { getGatewaySecret } from './secret.js'
+import { ADMISSION_HEADER_NAME, getGatewaySecret, getAdmissionSecret } from './secret.js'
 
 export interface GatewayServerOptions {
   /** 安全接入代理监听端口，默认 3081 */
@@ -328,13 +328,28 @@ export class GatewayServer {
     // 构造发往内部核心的请求头
     const proxyHeaders: Record<string, string | string[] | undefined> = { ...req.headers }
 
-    // 强制消除客户端可能伪造的内部网关密钥头
+    // 强制消除客户端可能伪造的内部网关密钥头与内部门禁放行凭证头
     delete proxyHeaders['x-dsh-gateway-secret']
+    delete proxyHeaders[ADMISSION_HEADER_NAME]
 
     // 注入当前进程真实有效的握手密钥，通知底座采纳真实客户端 IP
     const secret = getGatewaySecret(this.server)
     if (secret) {
       proxyHeaders['x-dsh-gateway-secret'] = secret
+    }
+
+    // 仅对已通过网关门禁认证的请求（排除未登录的 public 路径）注入内部放行凭证，
+    // 供新版 DSH (0.2.3-alpha.4+) connection.authentication 认证提供者识别并授予 owner Peer
+    if (
+      gateResult === 'loopback' ||
+      gateResult === 'token' ||
+      gateResult === 'bypass-tailscale' ||
+      gateResult === 'bypass-lan'
+    ) {
+      const admissionSecret = getAdmissionSecret(this.server)
+      if (admissionSecret) {
+        proxyHeaders[ADMISSION_HEADER_NAME] = admissionSecret
+      }
     }
 
     // 规范化溯源专用代理头
@@ -536,11 +551,16 @@ export class GatewayServer {
     )
     const proxyHeaders: Record<string, string | string[] | undefined> = { ...req.headers }
 
-    // 消除伪造并注入有效内部握手密钥与真实 IP
+    // 消除伪造并注入有效内部握手密钥、放行凭证与真实 IP
     delete proxyHeaders['x-dsh-gateway-secret']
+    delete proxyHeaders[ADMISSION_HEADER_NAME]
     const secret = getGatewaySecret(this.server)
     if (secret) {
       proxyHeaders['x-dsh-gateway-secret'] = secret
+    }
+    const admissionSecret = getAdmissionSecret(this.server)
+    if (admissionSecret) {
+      proxyHeaders[ADMISSION_HEADER_NAME] = admissionSecret
     }
 
     proxyHeaders['x-dsh-real-ip'] = clientIp
