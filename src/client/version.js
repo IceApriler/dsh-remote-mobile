@@ -3,4 +3,4 @@
  * 在 build-client.js 自动化打包时会自动同步
  */
 export const PLUGIN_VERSION = 'v1.11.1';
-export const BUILD_TIME = '2026-12-09 09:47:06';
+export const BUILD_TIME = '2026-12-09 10:30:20';

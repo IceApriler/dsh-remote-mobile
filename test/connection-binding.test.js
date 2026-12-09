@@ -211,7 +211,8 @@ test('connection 迟到就绪绑定测试 (bindConnectionAuth)', async (t) => {
     const binding = bindConnectionAuth(ctx, store, { retryIntervalMs: 20, retryWindowMs: 200 })
     assert.equal(ctx.__getInjectDisposeCalls(), 0)
     binding.dispose()
-    assert.equal(ctx.__getInjectDisposeCalls(), 1)
+    assert.ok(ctx.__injected.length >= 1)
+    assert.equal(ctx.__getInjectDisposeCalls(), ctx.__injected.length)
     cleanup()
   })
 

@@ -9,7 +9,10 @@ import {
   bindConnectionAuth,
   takeOverConnectionAuth,
   patchHttpServerWithVirtualizer,
+  mountIndexInjections,
 } from '../lib/bridge/compat.js'
+import { StyleSnippetStore } from '../lib/styles/style-snippets.js'
+import { detectServerMode } from '../lib/gateway/detector.js'
 import {
   ADMISSION_HEADER_NAME,
   generateGatewaySecret,
@@ -112,22 +115,25 @@ test('DSH 0.2.3-alpha.4+ 新版 connection.authentication 适配测试', async (
     const res2 = conn.authentication.authenticate({ headers: forgedHeaders, method: 'GET', url: 'http://127.0.0.1:3080/' })
     assert.equal(res2.rejection, 401)
 
-    // 3. Fetch Headers 携带本插件有效会话 Cookie（无内部头）→ 授予 owner Peer
+    // 3. Fetch Headers 携带本插件有效会话 Cookie（无内部头）→ 授予该设备专属 owner Peer
     const { code } = store.generateShortCode()
     const verifyRes = store.verify(code, 'iPhone Safari', '192.168.1.50')
     assert.equal(verifyRes.success, true)
     const cookieHeaders = new Headers({ cookie: `dsh_mobile_token=${verifyRes.token}` })
     const res3 = conn.authentication.authenticate({ headers: cookieHeaders, method: 'GET', url: 'http://127.0.0.1:3080/' })
-    assert.equal(res3.peer, conn.peers[0])
+    assert.ok(res3.peer)
+    assert.equal(res3.peer.principal.kind, 'owner')
+    assert.notEqual(res3.peer, conn.peers[0]) // 设备拥有独立于 loopback 的专属 Peer
 
     // 4. 未认证请求 → 拒绝 401
     const res4 = conn.authentication.authenticate({ headers: new Headers(), method: 'GET', url: 'http://127.0.0.1:3080/' })
     assert.equal(res4.rejection, 401)
 
-    // 清理后 provider 注销且 peer dispose
+    // 清理后 provider 注销且所有 peer dispose
     conn.__dsh_rm_auth_dispose__()
     assert.equal(conn.providers.size, 0)
     assert.equal(conn.peers[0].disposed, true)
+    assert.equal(res3.peer.disposed, true)
     assert.equal(conn.__dsh_rm_auth_takeover__, undefined)
   })
 
@@ -205,7 +211,10 @@ test('DSH 0.2.3-alpha.4+ 新版 connection.authentication 适配测试', async (
     }, createRes())
     assert.ok(lastForwardedReq)
     assert.equal(lastForwardedReq.headers[ADMISSION_HEADER_NAME], admissionSecret)
-    assert.equal(conn.authentication.authenticate({ headers: lastForwardedReq.headers }).peer, conn.peers[0])
+    const lanBypassAdmission = conn.authentication.authenticate({ headers: lastForwardedReq.headers })
+    assert.ok(lanBypassAdmission.peer)
+    assert.equal(lanBypassAdmission.peer.principal.kind, 'owner')
+    assert.notEqual(lanBypassAdmission.peer, conn.peers[0]) // LAN 免密使用独立网段 Peer
 
     // 场景 D：本机回环直连 3080 → 门禁 loopback 注入放行凭证，授予 owner Peer
     lastForwardedReq = null
@@ -288,5 +297,159 @@ test('DSH 0.2.3-alpha.4+ 新版 connection.authentication 适配测试', async (
     // 幂等再次应用不重复写入
     const second = applyDirectoryPickerBrowsePatch(content, { skipUiBrowse: true })
     assert.equal(second.changed, false)
+  })
+
+  await t.test('按设备独立 Peer：单设备注销与关闭免密直连时立即 dispose 对应 Peer，不波及本机及其他设备', () => {
+    const store = createStore({ allowTailscale: true, allowLan: true })
+    const conn = createV2Connection()
+    const fakeServer = {}
+    const admissionSecret = generateAdmissionSecret()
+    setAdmissionSecret(fakeServer, admissionSecret)
+
+    takeOverConnectionAuth(conn, store, { server: fakeServer })
+    const loopbackPeer = conn.peers[0]
+
+    // 1. 两台手机分别认证，各自获得独立 Peer
+    const code1 = store.generateShortCode().code
+    const dev1 = store.verify(code1, 'iPhone 15', '192.168.1.101')
+    const code2 = store.generateShortCode().code
+    const dev2 = store.verify(code2, 'Android Pixel', '192.168.1.102')
+
+    const peer1 = conn.authentication.authenticate({
+      headers: new Headers({ cookie: `dsh_mobile_token=${dev1.token}` }),
+    }).peer
+    const peer2 = conn.authentication.authenticate({
+      headers: new Headers({ cookie: `dsh_mobile_token=${dev2.token}` }),
+    }).peer
+    assert.ok(peer1 && peer2)
+    assert.notEqual(peer1, peer2)
+    assert.notEqual(peer1, loopbackPeer)
+
+    // 2. 注销手机 1 → 手机 1 的 Peer 立即 dispose（强踢 WS），手机 2 与本机 Peer 保持存活
+    store.revokeDevice(dev1.token)
+    assert.equal(peer1.disposed, true)
+    assert.equal(peer1.signal.aborted, true)
+    assert.equal(peer2.disposed, false)
+    assert.equal(loopbackPeer.disposed, false)
+
+    // 3. 免密直连：Tailscale 与 LAN 各自获得独立 Peer；关闭 Tailscale 免密仅销毁 Tailscale Peer
+    const tsPeer = conn.authentication.authenticate({
+      headers: new Headers({
+        [ADMISSION_HEADER_NAME]: admissionSecret,
+        'x-dsh-real-ip': '100.88.1.2',
+      }),
+    }).peer
+    const lanPeer = conn.authentication.authenticate({
+      headers: new Headers({
+        [ADMISSION_HEADER_NAME]: admissionSecret,
+        'x-dsh-real-ip': '192.168.1.200',
+      }),
+    }).peer
+    assert.ok(tsPeer && lanPeer)
+    assert.notEqual(tsPeer, lanPeer)
+
+    store.updateOptions({ allowTailscale: false })
+    assert.equal(tsPeer.disposed, true)
+    assert.equal(lanPeer.disposed, false)
+    assert.equal(loopbackPeer.disposed, false)
+
+    // 4. 一键注销全部设备 → 剩余设备 Peer 全部释放，本机 Peer 保持存活
+    store.revokeAllSessions()
+    assert.equal(peer2.disposed, true)
+    assert.equal(loopbackPeer.disposed, false)
+
+    conn.__dsh_rm_auth_dispose__()
+  })
+
+  await t.test('mountIndexInjections：webserver/index-inject 与 tapIndex 协同执行时不产生双重注入', () => {
+    const styleStore = new StyleSnippetStore()
+    let registeredTap = null
+    let indexInjectHandler = null
+    const mockCtx = {
+      webServer: {
+        tapIndex(fn) { registeredTap = fn },
+      },
+      on(event, handler) {
+        if (event === 'webserver/index-inject') indexInjectHandler = handler
+      },
+    }
+
+    mountIndexInjections(mockCtx, styleStore)
+    assert.ok(typeof indexInjectHandler === 'function')
+    assert.ok(typeof registeredTap === 'function')
+
+    const table = []
+    indexInjectHandler(table)
+    assert.ok(table.length >= 6)
+    assert.ok(table.every((row) => row.kind === 'html' && row.placement === 'head' && typeof row.html === 'string'))
+
+    // 模拟 DSH renderIndex：先拼装 index-inject 的 head 片段，再运行 tapIndex
+    const rawHtml = '<!DOCTYPE html><html><head><title>DSH</title></head><body></body></html>'
+    const afterTable = rawHtml.replace('<head>', `<head>${table.map((r) => r.html).join('')}`)
+    const finalHtml = registeredTap(afterTable)
+
+    assert.equal((finalHtml.match(/id="dsh-remote-mobile-style-snippets"/g) || []).length, 1)
+    assert.equal((finalHtml.match(/id="dsh-crypto-polyfill"/g) || []).length, 1)
+    assert.equal((finalHtml.match(/id="dsh-clipboard-polyfill"/g) || []).length, 1)
+    assert.equal((finalHtml.match(/id="dsh-draggable-nav"/g) || []).length, 1)
+    assert.equal((finalHtml.match(/id="dsh-mobile-dismiss"/g) || []).length, 1)
+    assert.equal((finalHtml.match(/id="dsh-force-desktop-suppression"/g) || []).length, 1)
+  })
+
+  await t.test('detectServerMode 优先读取动态监听端口并在原生 HTTPS 底座下自动回退 direct', () => {
+    // 1. --port 0 动态端口场景：config.port=0，公开 getter port=45123
+    const dynRes = detectServerMode({
+      webServer: {
+        host: '127.0.0.1',
+        port: 45123,
+        protocol: 'http:',
+        config: { host: '127.0.0.1', port: 0 },
+      },
+    }, 'proxy')
+    assert.equal(dynRes.mode, 'proxy')
+    assert.equal(dynRes.corePort, 45123)
+    assert.equal(dynRes.coreProtocol, 'http:')
+
+    // 2. 底座启用原生 TLS (https:)：自动回退 direct，避免 HTTP 代理转发 HTTPS 报 502
+    const tlsRes = detectServerMode({
+      webServer: {
+        host: '127.0.0.1',
+        port: 3080,
+        protocol: 'https:',
+      },
+    }, 'proxy')
+    assert.equal(tlsRes.mode, 'direct')
+    assert.equal(tlsRes.coreProtocol, 'https:')
+  })
+
+  await t.test('Cordis 严格注入 Proxy：直接访问 connection.authentication 抛错时仍可通过 ctx.get/双服务 inject 成功注册', () => {
+    const store = createStore()
+    const rawConn = createV2Connection()
+    // 模拟 Cordis 严格 Proxy：直接访问 connection.authentication 抛 without inject
+    const strictConnProxy = new Proxy(rawConn, {
+      get(target, prop, receiver) {
+        if (prop === 'authentication') {
+          throw new Error('cannot get property "connection.authentication" without inject')
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+
+    const ctx = {
+      get(name) {
+        if (name === 'connection') return strictConnProxy
+        if (name === 'connection.authentication') return rawConn.authentication
+        return undefined
+      },
+      on() { return () => {} },
+      inject() { return () => {} },
+    }
+
+    const binding = bindConnectionAuth(ctx, store)
+    assert.equal(binding.isAttached(), true)
+    assert.equal(rawConn.__dsh_rm_auth_mode__, 'provider')
+    assert.equal(rawConn.providers.size, 1)
+    binding.dispose()
+    assert.equal(rawConn.providers.size, 0)
   })
 })

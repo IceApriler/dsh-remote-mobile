@@ -28,7 +28,7 @@ export function apply(ctx) {
       meta.name = "viewport";
       document.head.appendChild(meta);
     }
-    meta.content = "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover";
+    meta.content = "width=device-width, initial-scale=1.0, viewport-fit=cover";
 
     // 全局长连接监听 (SSE 模式)：0 延时实时接收新设备配对/重新上线/IP审计事件，带自动重连
     if (!window.__DSH_REMOTE_MOBILE_SSE_LISTENER__) {

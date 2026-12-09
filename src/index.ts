@@ -230,14 +230,18 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
   // - direct + 回环核心时，外部手机无法直连，仅适合同机反向代理。
   bindDirectoryPickerRuntime(ctx, () => detection.isLoopback)
   const requestedMode = store.getOptions().mode ?? 'proxy'
+  const tlsDirectFallback =
+    requestedMode === 'proxy' && detection.mode === 'direct' && detection.coreProtocol === 'https:'
   const legacyDirectFallback =
-    requestedMode === 'proxy' && detection.mode === 'direct' && !detection.isLoopback
-  const directLoopbackWarning = detection.mode === 'direct' && detection.isLoopback
-  const modeWarning = legacyDirectFallback
-    ? `检测到底座监听 ${detection.rawCoreHost}，已自动使用 direct 模式；3080 直接对外，如需 proxy 请恢复 127.0.0.1 监听。`
-    : directLoopbackWarning
-      ? 'direct 模式 + 回环核心：外部手机无法直连，仅适合同机反向代理。'
-      : ''
+    requestedMode === 'proxy' && detection.mode === 'direct' && !detection.isLoopback && !tlsDirectFallback
+  const directLoopbackWarning = detection.mode === 'direct' && detection.isLoopback && !tlsDirectFallback
+  const modeWarning = tlsDirectFallback
+    ? '检测到底座已启用原生 HTTPS (TLS)，已自动回退 direct 模式以避免 HTTP 代理转发失败。'
+    : legacyDirectFallback
+      ? `检测到底座监听 ${detection.rawCoreHost}，已自动使用 direct 模式；3080 直接对外，如需 proxy 请恢复 127.0.0.1 监听。`
+      : directLoopbackWarning
+        ? 'direct 模式 + 回环核心：外部手机无法直连，仅适合同机反向代理。'
+        : ''
 
   let gatewayServer: GatewayServer | null = null
   let gatewayReadyPromise: Promise<number> | null = null

@@ -18,6 +18,8 @@ export interface ServerModeDetectionResult {
   coreHost: string
   /** 底座核心监听的端口（默认 3080） */
   corePort: number
+  /** 底座核心监听协议（DSH 0.2.3+ 支持原生 TLS，返回 'https:'） */
+  coreProtocol: 'http:' | 'https:'
   /** 底座原始配置是否判定为纯回环监听 */
   isLoopback: boolean
   /** 原始底座 host */
@@ -67,21 +69,35 @@ export function detectServerMode(
   configuredMode: 'proxy' | 'direct' = 'proxy',
   defaultCorePort = 3080
 ): ServerModeDetectionResult {
-  const webServer = (typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined) || ctx?.webServer
-  const webStartup = (typeof ctx?.get === 'function' ? ctx.get('webStartup') : undefined) || ctx?.webStartup
+  const webServer = typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer
+  const webStartup = typeof ctx?.get === 'function' ? ctx.get('webStartup') : ctx?.webStartup
 
-  // 提取宿主底座的 host 与 port 配置（保持原始字面量用于模式判定）
-  const coreHostRaw = webServer?.config?.host ?? webServer?.options?.host ?? webStartup?.host ?? '127.0.0.1'
-  const corePortRaw = webServer?.config?.port ?? webServer?.options?.port ?? webStartup?.port ?? webServer?.port ?? defaultCorePort
+  // 提取宿主底座的 host、port 与 protocol（优先读取 DSH 0.2.3+ 公开 getter，兼容 --port 0 动态端口与私有 config）
+  const coreHostRaw =
+    (typeof webServer?.host === 'string' && webServer.host.trim() ? webServer.host : undefined) ??
+    webServer?.config?.host ??
+    webServer?.options?.host ??
+    webStartup?.host ??
+    '127.0.0.1'
+
+  const listenedPort = typeof webServer?.port === 'number' && webServer.port > 0 ? webServer.port : undefined
+  const configuredPortCandidates = [
+    webServer?.config?.port,
+    webServer?.options?.port,
+    webStartup?.port,
+  ]
+  const validConfiguredPort = configuredPortCandidates.find((p) => typeof p === 'number' && p > 0)
+  const corePort = listenedPort ?? validConfiguredPort ?? defaultCorePort
+
+  const coreProtocol: 'http:' | 'https:' = webServer?.protocol === 'https:' ? 'https:' : 'http:'
 
   const rawCoreHost = String(coreHostRaw || '127.0.0.1').trim()
-  const corePort = Number(corePortRaw) || defaultCorePort
   const isLoopback = isLoopbackHost(rawCoreHost)
 
-  // proxy 是默认模式，但只在核心回环时成立；核心已对外监听时回退 direct，
-  // 以兼容旧版 webserver 配置或用户显式绑定的具体网卡 IP。
+  // proxy 是默认模式，但只在核心回环且非原生 HTTPS 时成立；
+  // 核心已对外监听或启用原生 TLS 时回退 direct，避免旧配置冲突或明文代理转发 HTTPS 报 502。
   const finalMode: ProxyMode =
-    configuredMode === 'direct' || !isLoopback ? 'direct' : 'proxy'
+    configuredMode === 'direct' || !isLoopback || coreProtocol === 'https:' ? 'direct' : 'proxy'
 
   // 仅对最终生效的 proxy 模式的目标核心地址执行 proxyTarget 规范化
   const coreHost = finalMode === 'proxy' ? normalizeGatewayTargetHost(rawCoreHost) : rawCoreHost
@@ -90,6 +106,7 @@ export function detectServerMode(
     mode: finalMode,
     coreHost,
     corePort,
+    coreProtocol,
     isLoopback,
     rawCoreHost,
   }

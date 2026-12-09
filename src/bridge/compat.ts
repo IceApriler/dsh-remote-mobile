@@ -776,38 +776,40 @@ export function mountIndexInjections(ctx: any, styleStore?: StyleSnippetStore): 
 
   ctx.on?.('webserver/index-inject', (table: any) => {
     if (Array.isArray(table)) {
+      // 使用带 id 的 kind:'html' 行输出，确保后续 tapIndex 与 res.end 响应层能命中 id 守卫，
+      // 避免新版 DSH renderRow 对 kind:'style'/'script' 不带 id 导致的双重注入。
       const mobileStyleCss = styleStore ? styleStore.collectCss() : ''
       if (mobileStyleCss) {
         table.push({
-          kind: 'style',
+          kind: 'html',
           placement: 'head',
-          text: mobileStyleCss,
+          html: buildMobileStyleTag(mobileStyleCss),
         })
       }
       table.push({
-        kind: 'script',
+        kind: 'html',
         placement: 'head',
-        text: CRYPTO_POLYFILL_SNIPPET,
+        html: `<script id="dsh-crypto-polyfill">${CRYPTO_POLYFILL_SNIPPET}</script>`,
       })
       table.push({
-        kind: 'script',
+        kind: 'html',
         placement: 'head',
-        text: CLIPBOARD_POLYFILL_SNIPPET,
+        html: `<script id="dsh-clipboard-polyfill">${CLIPBOARD_POLYFILL_SNIPPET}</script>`,
       })
       table.push({
-        kind: 'script',
+        kind: 'html',
         placement: 'head',
-        text: FORCE_DESKTOP_SUPPRESSION_SNIPPET,
+        html: `<script id="dsh-force-desktop-suppression">${FORCE_DESKTOP_SUPPRESSION_SNIPPET}</script>`,
       })
       table.push({
-        kind: 'script',
+        kind: 'html',
         placement: 'head',
-        text: DRAGGABLE_NAV_SNIPPET,
+        html: `<script id="dsh-draggable-nav">${DRAGGABLE_NAV_SNIPPET}</script>`,
       })
       table.push({
-        kind: 'script',
+        kind: 'html',
         placement: 'head',
-        text: MOBILE_DISMISS_SNIPPET,
+        html: `<script id="dsh-mobile-dismiss">${MOBILE_DISMISS_SNIPPET}</script>`,
       })
     }
   })
@@ -1107,6 +1109,23 @@ function readCompatHeader(headers: any, name: string): string | undefined {
 }
 
 /**
+ * 从 Fetch Headers 或 Node IncomingHttpHeaders 中提取本插件会话 Token
+ */
+function extractCompatToken(request: any, store: SessionStore): string | null {
+  if (!request || !request.headers) return null
+  const cookieHeader = readCompatHeader(request.headers, 'cookie')
+  const authHeader = readCompatHeader(request.headers, 'authorization')
+  const normalizedReq: any = {
+    headers: {
+      cookie: cookieHeader,
+      authorization: authHeader,
+    },
+    url: typeof request.url === 'string' ? request.url : '',
+  }
+  return store.extractTokenFromRequest(normalizedReq)
+}
+
+/**
  * 新版 DSH (0.2.3-alpha.4+) connection.authentication 提供者请求判定：
  * 1. 优先校验由本插件入口门禁（HTTP request / WS upgrade）写入的进程内放行凭证头
  *    x-dsh-rm-admitted（Fetch Request 会保留该头，解决 readRoot 丢失 socket 的问题）；
@@ -1128,16 +1147,7 @@ export function isRequestAdmittedByProvider(
   }
 
   // 兜底：直接验证本插件颁发的长效会话 Token（兼容无 socket 的 Fetch Request 场景）
-  const cookieHeader = readCompatHeader(request.headers, 'cookie')
-  const authHeader = readCompatHeader(request.headers, 'authorization')
-  const normalizedReq: any = {
-    headers: {
-      cookie: cookieHeader,
-      authorization: authHeader,
-    },
-    url: typeof request.url === 'string' ? request.url : '',
-  }
-  const token = store.extractTokenFromRequest(normalizedReq)
+  const token = extractCompatToken(request, store)
   if (token) {
     const realIp = readCompatHeader(request.headers, 'x-dsh-real-ip') || '127.0.0.1'
     if (store.validateToken(token, realIp)) {
@@ -1151,17 +1161,41 @@ export function isRequestAdmittedByProvider(
 export interface TakeOverConnectionAuthOptions {
   /** 关联的底座 http.Server 实例（用于精确匹配 WeakMap 中的内部放行凭证） */
   server?: any
+  /**
+   * DSH 0.2.3-alpha.4+ 的 connection.authentication 嵌套服务实例。
+   * Cordis 严格禁止在未 inject 'connection.authentication' 的上下文上直接访问
+   * connection.authentication 属性（会抛 "cannot get property without inject"），
+   * 必须通过 ctx.get('connection.authentication') 或 ctx.inject(['connection', 'connection.authentication']) 获取后显式传入。
+   */
+  authentication?: any
+}
+
+/**
+ * 安全读取 connection.authentication 服务（避免触发 Cordis Proxy 的 without inject 异常）
+ */
+function resolveAuthenticationService(connection: any, explicitAuth?: any): any {
+  if (explicitAuth && typeof explicitAuth.register === 'function') {
+    return explicitAuth
+  }
+  try {
+    const auth = connection?.authentication
+    if (auth && typeof auth.register === 'function') return auth
+  } catch {
+    // Cordis 在未声明 inject 'connection.authentication' 时会抛错，安全忽略
+  }
+  return undefined
 }
 
 /**
  * 透明接管 DSH 官方底座的 Token 鉴权服务：
  * - 新版 DSH (0.2.3-alpha.4+)：通过标准 connection.authentication.register() 注册认证提供者，
- *   由 connection.createPeer({ principal: { kind: 'owner' } }) 创建归属 Peer，零 monkey-patch；
+ *   按设备 Token / 免密网段 / 本机回环分别维护独立 owner Peer；当管理员注销单设备、一键注销全部
+ *   或关闭免密直连时，立即 dispose 对应 Peer，实时切断已建立的 WebSocket 长连接；
  * - 旧版 DSH (0.1.7 ~ 0.2.2)：回退至透明代理 connection.browserAuth / requestRejection / authorizeIndex / authorizeConnect。
  *
  * @param connection - DSH 底座提供的 connection 服务实例
  * @param store - 会话与配置管理器实例
- * @param options - 可选参数（如关联底座 server 实例）
+ * @param options - 可选参数（如关联底座 server 实例、显式传入的 authentication 服务）
  */
 export function takeOverConnectionAuth(
   connection: any,
@@ -1171,27 +1205,110 @@ export function takeOverConnectionAuth(
   if (!connection || connection.__dsh_rm_auth_takeover__) return
 
   // === 新版路径：DSH 0.2.3-alpha.4+ 标准 ConnectionAuthentication 提供者 ===
+  const authService = resolveAuthenticationService(connection, options.authentication)
   const hasV2Authentication =
-    connection.authentication &&
-    typeof connection.authentication.register === 'function' &&
+    Boolean(authService) &&
+    typeof authService.register === 'function' &&
     typeof connection.createPeer === 'function'
 
   if (hasV2Authentication) {
-    const peer = connection.createPeer({ principal: { kind: 'owner' } })
-    const unregisterProvider = connection.authentication.register({
+    const safeDisposePeer = (peer: any) => {
+      if (!peer || typeof peer.dispose !== 'function') return
+      try {
+        const maybePromise = peer.dispose()
+        if (maybePromise && typeof maybePromise.catch === 'function') {
+          maybePromise.catch(() => {})
+        }
+      } catch {}
+    }
+
+    // 本机回环专用 Peer（不会被外部设备注销波及）
+    const loopbackPeer = connection.createPeer({ principal: { kind: 'owner' } })
+    // 按已认证设备 Token 隔离的独立 Peer（支持单设备注销时毫秒级强踢 WebSocket）
+    const devicePeers = new Map<string, any>()
+    // 按免密网段隔离的独立 Peer（支持关闭免密直连时立即切断对应网段 WebSocket）
+    const bypassPeers = new Map<'Tailscale' | 'LAN', any>()
+
+    const getOrCreateDevicePeer = (token: string): any => {
+      const existing = devicePeers.get(token)
+      if (existing && !existing.signal?.aborted) return existing
+      const created = connection.createPeer({ principal: { kind: 'owner' } })
+      devicePeers.set(token, created)
+      return created
+    }
+
+    const getOrCreateBypassPeer = (bypassType: 'Tailscale' | 'LAN'): any => {
+      const existing = bypassPeers.get(bypassType)
+      if (existing && !existing.signal?.aborted) return existing
+      const created = connection.createPeer({ principal: { kind: 'owner' } })
+      bypassPeers.set(bypassType, created)
+      return created
+    }
+
+    // 监听设备撤销与免密关闭事件，立即释放对应 Peer 以切断活跃 WebSocket
+    const onDeviceRevoked = (payload?: { token?: string; all?: boolean; bypassType?: 'Tailscale' | 'LAN' }) => {
+      if (!payload) return
+      if (payload.all) {
+        for (const peer of devicePeers.values()) safeDisposePeer(peer)
+        devicePeers.clear()
+        return
+      }
+      if (payload.token) {
+        const peer = devicePeers.get(payload.token)
+        if (peer) {
+          devicePeers.delete(payload.token)
+          safeDisposePeer(peer)
+        }
+      }
+      if (payload.bypassType === 'Tailscale' || payload.bypassType === 'LAN') {
+        const peer = bypassPeers.get(payload.bypassType)
+        if (peer) {
+          bypassPeers.delete(payload.bypassType)
+          safeDisposePeer(peer)
+        }
+      }
+    }
+
+    if (typeof (store as any)?.on === 'function') {
+      ;(store as any).on('device-revoked', onDeviceRevoked)
+    }
+
+    const unregisterProvider = authService.register({
       authenticate: (request: any) => {
         if (!request || request.signal?.aborted || request.socket?.destroyed) return undefined
-        if (peer?.signal?.aborted) return undefined
-        if (isRequestAdmittedByProvider(request, store, options.server)) {
-          return peer
+        if (!isRequestAdmittedByProvider(request, store, options.server)) {
+          return undefined
         }
-        return undefined
+
+        // 1. 携带有效本插件会话 Token 的外部设备：分配该设备专属 Peer
+        const token = extractCompatToken(request, store)
+        if (token) {
+          const realIp = readCompatHeader(request.headers, 'x-dsh-real-ip') || '127.0.0.1'
+          if (store.validateToken(token, realIp)) {
+            return getOrCreateDevicePeer(token)
+          }
+        }
+
+        // 2. 免密直连设备（无 Token，经门禁放行凭证进入）：按网段分配免密专属 Peer
+        const realIp = readCompatHeader(request.headers, 'x-dsh-real-ip')
+        if (realIp && !isLoopbackIp(realIp)) {
+          if (isTailscaleIp(realIp)) return getOrCreateBypassPeer('Tailscale')
+          if (isLanIp(realIp)) return getOrCreateBypassPeer('LAN')
+        }
+
+        // 3. 本机回环直连：使用本机 Peer
+        return loopbackPeer?.signal?.aborted ? undefined : loopbackPeer
       },
     })
 
     connection.__dsh_rm_auth_takeover__ = true
     connection.__dsh_rm_auth_mode__ = 'provider'
     connection.__dsh_rm_auth_dispose__ = () => {
+      if (typeof (store as any)?.off === 'function') {
+        try {
+          ;(store as any).off('device-revoked', onDeviceRevoked)
+        } catch {}
+      }
       try {
         if (typeof unregisterProvider === 'function') {
           const maybePromise = unregisterProvider()
@@ -1200,14 +1317,11 @@ export function takeOverConnectionAuth(
           }
         }
       } catch {}
-      try {
-        if (typeof peer?.dispose === 'function') {
-          const maybePromise = peer.dispose()
-          if (maybePromise && typeof maybePromise.catch === 'function') {
-            maybePromise.catch(() => {})
-          }
-        }
-      } catch {}
+      safeDisposePeer(loopbackPeer)
+      for (const peer of devicePeers.values()) safeDisposePeer(peer)
+      devicePeers.clear()
+      for (const peer of bypassPeers.values()) safeDisposePeer(peer)
+      bypassPeers.clear()
       delete connection.__dsh_rm_auth_takeover__
       delete connection.__dsh_rm_auth_mode__
       delete connection.__dsh_rm_auth_dispose__
@@ -1216,6 +1330,17 @@ export function takeOverConnectionAuth(
   }
 
   // === 旧版路径：DSH 0.1.7 ~ 0.2.2 monkey-patch 兼容 ===
+  // 守卫：若 connection 具有 createPeer 但当前尚未拿到 authService，说明是新版 DSH，
+  // 绝不能误标为 legacy（否则会导致后续 authService 就绪时跳过 provider 注册）。
+  const hasLegacyHooks =
+    Boolean(connection.browserAuth && typeof connection.browserAuth.isAuthenticated === 'function') ||
+    typeof connection.requestRejection === 'function' ||
+    typeof connection.authorizeIndex === 'function' ||
+    typeof connection.authorizeConnect === 'function'
+  if (typeof connection.createPeer === 'function' && !hasLegacyHooks) {
+    return
+  }
+
   connection.__dsh_rm_auth_takeover__ = true
   connection.__dsh_rm_auth_mode__ = 'legacy'
 
@@ -1332,17 +1457,17 @@ export function injectTrustedHosts(target: any, ports: number[] = [3080, 3081], 
 
   // 2. 如果 target 是 Cordis 上下文 ctx，检查并提取各子服务的 trustedHosts
   try {
-    const wr = (typeof target.get === 'function' ? target.get('webRuntime') : undefined) || target.webRuntime
+    const wr = typeof target.get === 'function' ? target.get('webRuntime') : target.webRuntime
     if (wr && Array.isArray(wr.trustedHosts) && !arraysToInject.includes(wr.trustedHosts)) {
       arraysToInject.push(wr.trustedHosts)
     }
 
-    const conn = (typeof target.get === 'function' ? target.get('connection') : undefined) || target.connection
+    const conn = typeof target.get === 'function' ? target.get('connection') : target.connection
     if (conn && Array.isArray(conn.trustedHosts) && !arraysToInject.includes(conn.trustedHosts)) {
       arraysToInject.push(conn.trustedHosts)
     }
 
-    const ws = (typeof target.get === 'function' ? target.get('webStartup') : undefined) || target.webStartup
+    const ws = typeof target.get === 'function' ? target.get('webStartup') : target.webStartup
     if (ws && Array.isArray(ws.trustedHosts) && !arraysToInject.includes(ws.trustedHosts)) {
       arraysToInject.push(ws.trustedHosts)
     }
@@ -1471,6 +1596,18 @@ export function bindConnectionAuth(
     return candidates.find((value) => value && typeof value === 'object')
   }
 
+  /** 从任意可见通道读取 connection.authentication 嵌套服务实例（使用 ctx.get 避免 without inject 异常） */
+  const readAuthentication = (): any => {
+    const candidates: any[] = []
+    try {
+      if (typeof ctx?.get === 'function') candidates.push(ctx.get('connection.authentication'))
+    } catch {}
+    try {
+      if (typeof ctx?.root?.get === 'function') candidates.push(ctx.root.get('connection.authentication'))
+    } catch {}
+    return candidates.find((value) => value && typeof value.register === 'function')
+  }
+
   const clearTimer = () => {
     if (timer) {
       clearTimeout(timer)
@@ -1478,7 +1615,7 @@ export function bindConnectionAuth(
     }
   }
 
-  const tryAttach = (candidate?: any): boolean => {
+  const tryAttach = (candidate?: any, candidateAuth?: any): boolean => {
     if (disposed) return false
     const connection = candidate && typeof candidate === 'object' ? candidate : readConnection()
     if (!connection) return attached
@@ -1489,11 +1626,19 @@ export function bindConnectionAuth(
       clearTimer()
       return true
     }
+    const authentication =
+      candidateAuth && typeof candidateAuth.register === 'function'
+        ? candidateAuth
+        : readAuthentication()
     let tookOver = false
     try {
-      takeOverConnectionAuth(connection, store, { server: options.server })
+      takeOverConnectionAuth(connection, store, {
+        server: options.server,
+        authentication,
+      })
       tookOver = Boolean((connection as any).__dsh_rm_auth_takeover__)
-    } catch {
+    } catch (err) {
+      ctx?.logger?.warn?.('[dsh-remote-mobile] 接管官方 connection 鉴权服务异常:', err)
       tookOver = false
     }
     if (tookOver) {
@@ -1509,29 +1654,49 @@ export function bindConnectionAuth(
 
   /** 注册事件/注入监听（逐条独立 try，单条失败不影响其余通道） */
   const subscribe = () => {
-    // 通道 2：标准 Cordis 动态注入
+    const pushInjectHandle = (injectHandle: any) => {
+      if (typeof injectHandle === 'function') {
+        unsubscribers.push(() => {
+          try {
+            injectHandle()
+          } catch {}
+        })
+      } else if (injectHandle && typeof injectHandle.dispose === 'function') {
+        unsubscribers.push(() => {
+          try {
+            injectHandle.dispose()
+          } catch {}
+        })
+      }
+    }
+
+    // 通道 2a：DSH 0.2.3+ 标准双服务注入（同时注入 connection 与 connection.authentication）
+    try {
+      if (typeof ctx?.inject === 'function') {
+        const v2Handle = ctx.inject(['connection', 'connection.authentication'], (authCtx: any) => {
+          try {
+            const conn = typeof authCtx?.get === 'function' ? authCtx.get('connection') : authCtx?.connection
+            const auth =
+              typeof authCtx?.get === 'function'
+                ? authCtx.get('connection.authentication')
+                : authCtx?.['connection.authentication']
+            tryAttach(conn, auth)
+          } catch {}
+        })
+        pushInjectHandle(v2Handle)
+      }
+    } catch {}
+
+    // 通道 2b：兼容旧版 DSH (0.1.7 ~ 0.2.2) 单服务动态注入
     try {
       if (typeof ctx?.inject === 'function') {
         const injectHandle = ctx.inject(['connection'], (connCtx: any) => {
           try {
-            const conn =
-              (typeof connCtx?.get === 'function' ? connCtx.get('connection') : undefined) ?? connCtx?.connection
+            const conn = typeof connCtx?.get === 'function' ? connCtx.get('connection') : connCtx?.connection
             tryAttach(conn)
           } catch {}
         })
-        if (typeof injectHandle === 'function') {
-          unsubscribers.push(() => {
-            try {
-              injectHandle()
-            } catch {}
-          })
-        } else if (injectHandle && typeof injectHandle.dispose === 'function') {
-          unsubscribers.push(() => {
-            try {
-              injectHandle.dispose()
-            } catch {}
-          })
-        }
+        pushInjectHandle(injectHandle)
       }
     } catch {}
 
@@ -1539,8 +1704,11 @@ export function bindConnectionAuth(
     try {
       if (typeof ctx?.on === 'function') {
         const handler = (name: string, value: any) => {
-          if (name !== 'connection') return
-          tryAttach(value)
+          if (name === 'connection') {
+            tryAttach(value)
+          } else if (name === 'connection.authentication') {
+            tryAttach(undefined, value)
+          }
         }
         let off: any
         try {
