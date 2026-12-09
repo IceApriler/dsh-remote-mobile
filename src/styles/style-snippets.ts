@@ -49,6 +49,8 @@ export interface StyleSnippet {
   mobileEnabled: boolean
   /** 是否为内置预设（内置不可删除，仅可启停） */
   builtin?: boolean
+  /** 是否已由 DSH 原生响应式模块接管（如 DSH 0.2.3+ 的 ui-responsive 接管侧边栏抽屉） */
+  supersededByNative?: boolean
   createdAt?: number
   updatedAt?: number
 }
@@ -808,6 +810,8 @@ export class StyleSnippetStore {
   private customOrder: string[] = []
   private persistTimer: ReturnType<typeof setTimeout> | null = null
   private dirty = false
+  /** 宿主是否已启用 DSH 原生响应式模块（@deepseek-ai/dsh-client-ui-responsive），命中时自动让出 preset-sidebar */
+  private nativeResponsiveUi = false
 
   constructor(filePath: string = DEFAULT_STYLE_FILE) {
     this.filePath = filePath
@@ -936,12 +940,23 @@ export class StyleSnippetStore {
     }
   }
 
+  /** 标记宿主是否已启用 DSH 原生响应式 UI（命中时自动跳过 preset-sidebar 覆写） */
+  setNativeResponsiveUi(enabled: boolean): void {
+    this.nativeResponsiveUi = Boolean(enabled)
+  }
+
+  /** 查询宿主是否已启用 DSH 原生响应式 UI */
+  isNativeResponsiveUi(): boolean {
+    return this.nativeResponsiveUi
+  }
+
   /** 全部片段：内置预设（按注册序）+ 自定义片段（按 customOrder）。lang 决定内置预设名称/描述的本地化。 */
   list(lang: 'zh' | 'en' = 'zh'): StyleSnippet[] {
     const l = lang === 'en' ? 'en' : 'zh'
     const out: StyleSnippet[] = []
     for (const preset of BUILTIN_PRESETS) {
       const st = this.presetStates.get(preset.id) ?? {}
+      const supersededByNative = this.nativeResponsiveUi && preset.id === 'preset-sidebar'
       out.push({
         id: preset.id,
         name: preset.name[l],
@@ -950,6 +965,7 @@ export class StyleSnippetStore {
         pcEnabled: st.pc ?? preset.defaultPcEnabled ?? false,
         mobileEnabled: st.mobile ?? preset.defaultMobileEnabled ?? true,
         builtin: true,
+        ...(supersededByNative ? { supersededByNative: true } : {}),
       })
     }
     for (const id of this.customOrder) {
@@ -1059,6 +1075,8 @@ export class StyleSnippetStore {
   collectCss(): string {
     const parts: string[] = []
     for (const snippet of this.list()) {
+      // DSH 0.2.3+ 已原生提供移动端侧边栏抽屉，自动跳过旧版 preset-sidebar 覆写
+      if (snippet.supersededByNative) continue
       const pc = snippet.pcEnabled
       const mobile = snippet.mobileEnabled
       if (!pc && !mobile) continue

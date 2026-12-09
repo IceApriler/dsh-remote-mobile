@@ -581,6 +581,7 @@ export function createRoutes(
           success: true,
           snippets: styleStore.list(lang),
           persistPath: styleStore.persistPath,
+          nativeResponsiveUi: styleStore.isNativeResponsiveUi(),
         })
       },
     },

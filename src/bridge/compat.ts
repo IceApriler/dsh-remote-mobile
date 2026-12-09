@@ -379,17 +379,52 @@ export const MOBILE_DISMISS_SNIPPET = `
 })();
 `
 
+/** DSH 0.2.3+ 官方响应式 UI 模块标识（存在且未禁用时说明官方已提供原生移动端侧边栏抽屉） */
+export const NATIVE_RESPONSIVE_UI_ID = 'ui-responsive'
+export const NATIVE_RESPONSIVE_UI_PKG = '@deepseek-ai/dsh-client-ui-responsive'
+
+/**
+ * 探测宿主 DSH 是否已激活官方响应式 UI 模块（@deepseek-ai/dsh-client-ui-responsive）。
+ * 仅依赖 Cordis loader 公开 entries 结构，不依赖脆弱的版本号解析：
+ * - DSH 0.2.3+ 默认挂载 ui-responsive → 返回 true（插件自动让出旧版侧边栏抽屉覆写）；
+ * - DSH 0.1.7 ~ 0.2.2 无该模块 → 返回 false（完整保留插件侧边栏抽屉覆写）。
+ */
+export function detectNativeResponsiveUi(ctx: any): boolean {
+  try {
+    const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : undefined
+    if (!loader || typeof loader.entries !== 'function') return false
+    for (const entry of loader.entries()) {
+      try {
+        if (entry?.disabled) continue
+        const id = typeof entry?.id === 'string' ? entry.id : ''
+        const pkgName = typeof entry?.options?.name === 'string' ? entry.options.name : ''
+        if (id === NATIVE_RESPONSIVE_UI_ID || pkgName === NATIVE_RESPONSIVE_UI_PKG) {
+          return true
+        }
+      } catch {}
+    }
+  } catch {}
+  return false
+}
+
+export interface InjectHtmlPayloadOptions {
+  /** 是否跳过旧版侧边栏抽屉交互脚本（DRAGGABLE_NAV_SNIPPET / MOBILE_DISMISS_SNIPPET） */
+  skipSidebarScripts?: boolean
+}
+
 /**
  * 向 HTML 文档的 <head> 顶部安全注入样式片段与 Polyfill 脚本（自带幂等防重守卫）
  *
  * @param html - 待注入的原始 HTML 字符串
  * @param isMobile - 是否为移动端（用于追加 data-dsh-mobile 标记）
  * @param mobileStyleCss - 动态收集的样式片段 CSS（支持按视口宽度生效）
+ * @param options - 可选控制项（如新版官方原生抽屉存在时跳过旧版抽屉脚本）
  */
 export function injectHtmlPayload(
   html: string,
   isMobile: boolean = false,
-  mobileStyleCss: string = ''
+  mobileStyleCss: string = '',
+  options: InjectHtmlPayloadOptions = {}
 ): string {
   if (!html || !html.includes('<head>')) return html
 
@@ -403,14 +438,14 @@ export function injectHtmlPayload(
     result = result.replace('<head>', `<head>${buildMobileStyleTag(mobileStyleCss)}`)
   }
 
-  // 2. 悬浮把手拖拽脚本（全端注入，内部自带仅折叠时生效守卫）
-  if (!result.includes('id="dsh-draggable-nav"')) {
-    result = result.replace('<head>', `<head><script id="dsh-draggable-nav">${DRAGGABLE_NAV_SNIPPET}</script>`)
-  }
-
-  // 3. 移动端抽屉「点外部收起」脚本
-  if (!result.includes('id="dsh-mobile-dismiss"')) {
-    result = result.replace('<head>', `<head><script id="dsh-mobile-dismiss">${MOBILE_DISMISS_SNIPPET}</script>`)
+  // 2. 悬浮把手拖拽脚本 & 移动端抽屉「点外部收起」脚本（仅在旧版无官方原生抽屉时注入）
+  if (!options.skipSidebarScripts) {
+    if (!result.includes('id="dsh-draggable-nav"')) {
+      result = result.replace('<head>', `<head><script id="dsh-draggable-nav">${DRAGGABLE_NAV_SNIPPET}</script>`)
+    }
+    if (!result.includes('id="dsh-mobile-dismiss"')) {
+      result = result.replace('<head>', `<head><script id="dsh-mobile-dismiss">${MOBILE_DISMISS_SNIPPET}</script>`)
+    }
   }
 
   // 4. 非安全上下文 Crypto Polyfill 脚本
@@ -464,6 +499,7 @@ export function patchHttpServerWithVirtualizer(
     const userAgent = req.headers['user-agent'] || ''
     const isMobile = isMobileUserAgent(userAgent)
     const mobileStyleCss = styleStore ? styleStore.collectCss() : ''
+    const skipSidebarScripts = Boolean(styleStore?.isNativeResponsiveUi())
 
     // 0. 优先在 Socket 首道关卡记录未经虚拟化篡改的真实客户端物理 IP (防止 Keep-Alive 连接复用污染)
     if (req.socket && !(req.socket as any).__dsh_real_remote_address__) {
@@ -495,7 +531,7 @@ export function patchHttpServerWithVirtualizer(
 
       if (shouldInject && chunk) {
         if (typeof chunk === 'string' && chunk.includes('<head>')) {
-          const updated = injectHtmlPayload(chunk, isMobile, mobileStyleCss)
+          const updated = injectHtmlPayload(chunk, isMobile, mobileStyleCss, { skipSidebarScripts })
           if (updated !== chunk) {
             chunk = updated
             injected = true
@@ -509,7 +545,7 @@ export function patchHttpServerWithVirtualizer(
             try {
               const decompressed = zlib.gunzipSync(chunk).toString('utf8')
               if (decompressed.includes('<head>')) {
-                const updated = injectHtmlPayload(decompressed, isMobile, mobileStyleCss)
+                const updated = injectHtmlPayload(decompressed, isMobile, mobileStyleCss, { skipSidebarScripts })
                 if (updated !== decompressed) {
                   chunk = zlib.gzipSync(Buffer.from(updated, 'utf8'))
                   injected = true
@@ -520,7 +556,7 @@ export function patchHttpServerWithVirtualizer(
             try {
               const decompressed = zlib.inflateSync(chunk).toString('utf8')
               if (decompressed.includes('<head>')) {
-                const updated = injectHtmlPayload(decompressed, isMobile, mobileStyleCss)
+                const updated = injectHtmlPayload(decompressed, isMobile, mobileStyleCss, { skipSidebarScripts })
                 if (updated !== decompressed) {
                   chunk = zlib.deflateSync(Buffer.from(updated, 'utf8'))
                   injected = true
@@ -531,7 +567,7 @@ export function patchHttpServerWithVirtualizer(
             // 普通未压缩 Buffer
             const str = chunk.toString('utf8')
             if (str.includes('<head>')) {
-              const updated = injectHtmlPayload(str, isMobile, mobileStyleCss)
+              const updated = injectHtmlPayload(str, isMobile, mobileStyleCss, { skipSidebarScripts })
               if (updated !== str) {
                 chunk = Buffer.from(updated, 'utf8')
                 injected = true
@@ -764,10 +800,11 @@ export function mountIndexInjections(ctx: any, styleStore?: StyleSnippetStore): 
   ctx.__dsh_rm_index_mounted__ = true
   const injectFn = (html: string) => {
     const mobileStyleCss = styleStore ? styleStore.collectCss() : ''
+    const skipSidebarScripts = Boolean(styleStore?.isNativeResponsiveUi())
     // tapIndex 阶段在服务端模板渲染期执行，尚未绑定单次请求的 UA，
     // 因此 isMobile 设为 false，样式的 collectCss() 自带 @media 视口查询，
     // PC 与移动端均能完美自适应生效。
-    return injectHtmlPayload(html, false, mobileStyleCss)
+    return injectHtmlPayload(html, false, mobileStyleCss, { skipSidebarScripts })
   }
 
   if (ctx.webServer && typeof ctx.webServer.tapIndex === 'function') {
@@ -779,6 +816,7 @@ export function mountIndexInjections(ctx: any, styleStore?: StyleSnippetStore): 
       // 使用带 id 的 kind:'html' 行输出，确保后续 tapIndex 与 res.end 响应层能命中 id 守卫，
       // 避免新版 DSH renderRow 对 kind:'style'/'script' 不带 id 导致的双重注入。
       const mobileStyleCss = styleStore ? styleStore.collectCss() : ''
+      const skipSidebarScripts = Boolean(styleStore?.isNativeResponsiveUi())
       if (mobileStyleCss) {
         table.push({
           kind: 'html',
@@ -801,16 +839,18 @@ export function mountIndexInjections(ctx: any, styleStore?: StyleSnippetStore): 
         placement: 'head',
         html: `<script id="dsh-force-desktop-suppression">${FORCE_DESKTOP_SUPPRESSION_SNIPPET}</script>`,
       })
-      table.push({
-        kind: 'html',
-        placement: 'head',
-        html: `<script id="dsh-draggable-nav">${DRAGGABLE_NAV_SNIPPET}</script>`,
-      })
-      table.push({
-        kind: 'html',
-        placement: 'head',
-        html: `<script id="dsh-mobile-dismiss">${MOBILE_DISMISS_SNIPPET}</script>`,
-      })
+      if (!skipSidebarScripts) {
+        table.push({
+          kind: 'html',
+          placement: 'head',
+          html: `<script id="dsh-draggable-nav">${DRAGGABLE_NAV_SNIPPET}</script>`,
+        })
+        table.push({
+          kind: 'html',
+          placement: 'head',
+          html: `<script id="dsh-mobile-dismiss">${MOBILE_DISMISS_SNIPPET}</script>`,
+        })
+      }
     }
   })
 }

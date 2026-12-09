@@ -10,6 +10,7 @@ import {
   takeOverConnectionAuth,
   patchHttpServerWithVirtualizer,
   mountIndexInjections,
+  detectNativeResponsiveUi,
 } from '../lib/bridge/compat.js'
 import { StyleSnippetStore } from '../lib/styles/style-snippets.js'
 import { detectServerMode } from '../lib/gateway/detector.js'
@@ -451,5 +452,73 @@ test('DSH 0.2.3-alpha.4+ 新版 connection.authentication 适配测试', async (
     assert.equal(rawConn.providers.size, 1)
     binding.dispose()
     assert.equal(rawConn.providers.size, 0)
+  })
+
+  await t.test('原生响应式探测 (detectNativeResponsiveUi)：新版自动跳过 preset-sidebar 与抽屉脚本，旧版完全不受影响', () => {
+    // 1. 新版 DSH（存在未禁用的 @deepseek-ai/dsh-client-ui-responsive）
+    const v2Ctx = {
+      get(name) {
+        if (name !== 'loader') return undefined
+        return {
+          entries: () => [
+            { id: 'ui-sidebar', disabled: false, options: { name: '@deepseek-ai/dsh-client-ui-sidebar' } },
+            { id: 'ui-responsive', disabled: false, options: { name: '@deepseek-ai/dsh-client-ui-responsive' } },
+          ],
+        }
+      },
+    }
+    assert.equal(detectNativeResponsiveUi(v2Ctx), true)
+
+    // 2. 禁用态或旧版 DSH（无 ui-responsive）
+    const disabledCtx = {
+      get(name) {
+        if (name !== 'loader') return undefined
+        return {
+          entries: () => [
+            { id: 'ui-responsive', disabled: true, options: { name: '@deepseek-ai/dsh-client-ui-responsive' } },
+          ],
+        }
+      },
+    }
+    assert.equal(detectNativeResponsiveUi(disabledCtx), false)
+    assert.equal(detectNativeResponsiveUi({ get: () => undefined }), false)
+
+    // 3. 命中新版时：StyleSnippetStore 跳过 preset-sidebar，保留 preset-settings 与 preset-main
+    const tmpStyleFile = `${tmpdir()}/dsh-v2-style-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+    tmpFiles.push(tmpStyleFile)
+    const styleStore = new StyleSnippetStore(tmpStyleFile)
+    styleStore.setNativeResponsiveUi(true)
+
+    const list = styleStore.list('zh')
+    const sidebarItem = list.find((s) => s.id === 'preset-sidebar')
+    const mainItem = list.find((s) => s.id === 'preset-main')
+    assert.equal(sidebarItem?.supersededByNative, true)
+    assert.equal(mainItem?.supersededByNative, undefined)
+
+    const css = styleStore.collectCss()
+    assert.ok(!css.includes('(preset-sidebar)'))
+    assert.ok(css.includes('(preset-settings)'))
+    assert.ok(css.includes('(preset-main)'))
+
+    // 4. HTML 注入层跳过旧版抽屉脚本（dsh-draggable-nav / dsh-mobile-dismiss），保留 Polyfill 与其余样式
+    let registeredTap = null
+    let indexInjectHandler = null
+    mountIndexInjections({
+      webServer: { tapIndex(fn) { registeredTap = fn } },
+      on(event, handler) { if (event === 'webserver/index-inject') indexInjectHandler = handler },
+    }, styleStore)
+
+    const table = []
+    indexInjectHandler(table)
+    const tableHtml = table.map((r) => r.html).join('')
+    assert.ok(tableHtml.includes('id="dsh-remote-mobile-style-snippets"'))
+    assert.ok(tableHtml.includes('id="dsh-crypto-polyfill"'))
+    assert.ok(!tableHtml.includes('id="dsh-draggable-nav"'))
+    assert.ok(!tableHtml.includes('id="dsh-mobile-dismiss"'))
+
+    const tapped = registeredTap('<!DOCTYPE html><html><head><title>DSH</title></head><body></body></html>')
+    assert.ok(tapped.includes('id="dsh-remote-mobile-style-snippets"'))
+    assert.ok(!tapped.includes('id="dsh-draggable-nav"'))
+    assert.ok(!tapped.includes('id="dsh-mobile-dismiss"'))
   })
 })

@@ -298,36 +298,46 @@ export function StylesCard({ lang, showToast }) {
                                 fontSize: '10px',
                                 padding: '1px 6px',
                                 borderRadius: '8px',
-                                background: 'rgba(59,130,246,0.12)',
-                                color: '#3b82f6',
+                                background: s.supersededByNative ? 'rgba(16,185,129,0.14)' : 'rgba(59,130,246,0.12)',
+                                color: s.supersededByNative ? '#10b981' : '#3b82f6',
                                 fontWeight: '600',
                               }}
                             >
-                              {scopeBadge(s)}
+                              {s.supersededByNative
+                                ? (lang === 'en' ? 'Native Drawer Active' : '已由 DSH 原生抽屉接管')
+                                : scopeBadge(s)}
                             </span>
                           </div>
-                          {s.description ? (
+                          {s.supersededByNative ? (
+                            <div style={{ fontSize: '11px', color: 'var(--dsw-alias-success, #10b981)', marginTop: '3px' }}>
+                              {lang === 'en'
+                                ? 'DSH native responsive sidebar (ui-responsive) is active; this legacy override is automatically skipped.'
+                                : '已检测到当前 DSH 内置原生移动端响应式抽屉（ui-responsive），本旧版侧边栏覆写已自动让位。'}
+                            </div>
+                          ) : s.description ? (
                             <div style={{ fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #888)', marginTop: '3px' }}>
                               {s.description}
                             </div>
                           ) : null}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px 8px', flexWrap: 'wrap', maxWidth: '100%' }}>
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', cursor: s.supersededByNative ? 'not-allowed' : 'pointer', opacity: s.supersededByNative ? 0.45 : 1, whiteSpace: 'nowrap' }}>
                             <input
                               type="checkbox"
-                              checked={s.pcEnabled}
+                              checked={s.supersededByNative ? false : s.pcEnabled}
+                              disabled={Boolean(s.supersededByNative)}
                               onChange={(e) => toggle(s.id, 'pc', e.target.checked)}
-                              style={{ accentColor: '#3b82f6', width: '16px', height: '16px', cursor: 'pointer' }}
+                              style={{ accentColor: '#3b82f6', width: '16px', height: '16px', cursor: s.supersededByNative ? 'not-allowed' : 'pointer' }}
                             />
                             🖥️ {t('stylesPcShort', lang)}
                           </label>
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', cursor: s.supersededByNative ? 'not-allowed' : 'pointer', opacity: s.supersededByNative ? 0.45 : 1, whiteSpace: 'nowrap' }}>
                             <input
                               type="checkbox"
-                              checked={s.mobileEnabled}
+                              checked={s.supersededByNative ? false : s.mobileEnabled}
+                              disabled={Boolean(s.supersededByNative)}
                               onChange={(e) => toggle(s.id, 'mobile', e.target.checked)}
-                              style={{ accentColor: '#3b82f6', width: '16px', height: '16px', cursor: 'pointer' }}
+                              style={{ accentColor: '#3b82f6', width: '16px', height: '16px', cursor: s.supersededByNative ? 'not-allowed' : 'pointer' }}
                             />
                             📱 {t('stylesMobileShort', lang)}
                           </label>

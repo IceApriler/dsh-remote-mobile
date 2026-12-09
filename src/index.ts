@@ -27,6 +27,7 @@ import {
   registerRemoteWebUiPairingBridge,
   bindConnectionAuth,
   injectTrustedHosts,
+  detectNativeResponsiveUi,
 } from './bridge/compat.js'
 import { bindDirectoryPickerRuntime, getDirectoryPickerStatus } from './bridge/directory-picker.js'
 import { ensureCliLauncher, describeCliLauncher, isCliLauncherTestEnvironment } from './cli/launcher.js'
@@ -120,6 +121,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
   // 1. 初始化会话与令牌持久化管理器及内部握手密钥
   const store = new SessionStore(config)
   const styleStore = new StyleSnippetStore()
+  styleStore.setNativeResponsiveUi(detectNativeResponsiveUi(ctx))
   const gateMiddleware = createGlobalAuthGate(store)
 
   // 1.1 把命令行工具落位到用户级 bin 目录（~/.local/bin）：`dsh plugin add` 只会在
@@ -346,7 +348,8 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
     if (disposed) return
 
     try {
-      // 先完成受信任主机同步与底层门禁补挂，避免被 connection 等待窗口推迟
+      // 先完成受信任主机同步、官方响应式能力复查与底层门禁补挂，避免被 connection 等待窗口推迟
+      styleStore.setNativeResponsiveUi(detectNativeResponsiveUi(ctx))
       syncTrustedHosts()
       const webServer = (typeof ctx.get === 'function' ? ctx.get('webServer') : undefined) || ctx.webServer
       if (webServer?.server) {
