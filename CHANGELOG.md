@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-09
+
+### Added (全面兼容 DSH 0.2.3+ 新版鉴权与响应式架构)
+
+- **接入官方 `connection.authentication` 标准认证提供者（`src/bridge/compat.ts`, `src/gateway/secret.ts`, `src/gateway/server.ts`, `src/index.ts`）**：
+  - 自动探测 DSH `0.2.3-alpha.4+` 提供的 `connection.authentication.register()` 与 `connection.createPeer()`，采用双服务注入 `ctx.inject(['connection', 'connection.authentication'])` 与安全 `ctx.get(...)` 读取，避免触发新版 Cordis 严格依赖注入异常；旧版 DSH（`0.1.7 ~ 0.2.2`）自动回退原透明接管逻辑，零回归；
+  - 引入与 `gatewaySecret` 隔离的进程内放行凭证（`x-dsh-rm-admitted`），入口处强制剥离外部客户端伪造值，仅对已通过门禁认证（`loopback` / `token` / `bypass-*`）的 HTTP 与 WebSocket Upgrade 请求下发，完美兼容官方 `remote-connection.readRoot` 的 Fetch `Headers`（无 `socket`）鉴权链路，彻底消除二次校验；
+  - **按设备独立 Peer 实时强踢 WebSocket**：分别为本机回环、各已认证设备 Token、Tailscale / LAN 免密网段维护独立 `owner` Peer；当管理员注销单设备、一键注销全部设备或关闭免密直连时，立即调用对应 `peer.dispose()` 实时切断已建立的 WebSocket 长连接与流式响应，且不波及本机及其他设备。
+- **路由匿名策略显式声明（`src/routes/api.ts`, `src/routes/register.ts`）**：
+  - 为插件注册的全部 19 条路由统一声明 `auth: 'anonymous'`，适配 DSH `0.2.3+` `WebServer` 默认 `auth: 'required'` 策略，防止 `/auth` 登录页、`/api/remote-mobile/public-key` 及无头 CLI 状态接口被底座提前拦截为 401（实际访问控制仍由插件门禁严格保护）。
+- **官方原生响应式 UI 自动让位（`src/bridge/compat.ts`, `src/styles/style-snippets.ts`, `src/routes/api.ts`, `src/client/components/StylesCard.jsx`）**：
+  - 新增 `detectNativeResponsiveUi(ctx)`，通过 Cordis `loader.entries()` 探测宿主是否激活 `@deepseek-ai/dsh-client-ui-responsive`（不依赖脆弱的版本号解析）；
+  - 命中新版 DSH 时自动跳过旧版 `preset-sidebar` 覆写与 `DRAGGABLE_NAV_SNIPPET` / `MOBILE_DISMISS_SNIPPET` 抽屉脚本，保留 `preset-settings`、`preset-main` 高密度排版与自定义 CSS 片段，并在设置页展示「已由 DSH 原生抽屉接管」提示；旧版 DSH 行为 100% 保持不变。
+
+### Fixed (稳定性与细节优化)
+
+- **修复 `index.html` CSS/JS 双重注入（`src/bridge/compat.ts`）**：`webserver/index-inject` 统一输出带 `id="dsh-..."` 的 `kind: 'html'` 行，与 `tapIndex` / `res.end` 保持严格幂等去重。
+- **修复动态端口与原生 HTTPS 底座探测（`src/gateway/detector.ts`, `src/index.ts`）**：优先读取新版 `WebServer` 公开的 `host` / `port` / `protocol` 属性，准确识别 `--port 0` 系统分配端口；检测到底座启用原生 TLS（`https:`）时自动回退 `direct` 模式并给出提示，避免明文代理转发 HTTPS 报 502。
+- **目录选择器补丁防重（`src/bridge/directory-picker.ts`）**：运行时探测到新版 `dsh-web-app` bundle 已内置 `ui-directory-picker-browse` 时跳过重复插入。
+- **放开移动端双指缩放（`src/client/index.jsx`）**：移除 `viewport` 的 `maximum-scale=1.0, user-scalable=no`，方便手机端放大查看长代码块与表格。
+- **清理残留的 `ctx.get(...) || ctx.xxx` 回退访问（`src/index.ts`, `src/bridge/compat.ts`, `src/gateway/detector.ts`）**：消除卸载竞态或未注入服务下触发 Cordis Proxy 异常的风险。
+- **测试覆盖**：新增 `test/v2-auth-provider.test.js`（覆盖新版 Provider、Fetch Headers、伪造头剥离、WS Upgrade、按设备独立 Peer 实时强踢、双重注入防重、动态端口/TLS 探测、Cordis 严格 Proxy、原生响应式让位等），更新 `test/routes-contract.test.js` 与 `test/connection-binding.test.js`。
+
+---
+
 ## [1.11.1] - 2026-12-07
 
 ### Fixed (修复 Windows / Linux / macOS 多网卡环境下局域网地址与二维码误选虚拟网卡，fixes #15)

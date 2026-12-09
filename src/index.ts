@@ -306,8 +306,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
       gatewayServer.close().catch(() => {})
     }
     const webServer =
-      (typeof ctx.get === 'function' ? ctx.get('webServer') : undefined) ||
-      (ctx as any).webServer
+      typeof ctx.get === 'function' ? ctx.get('webServer') : (ctx as any).webServer
     if (webServer?.server) {
       clearGatewaySecret(webServer.server)
       clearAdmissionSecret(webServer.server)
@@ -351,7 +350,7 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
       // 先完成受信任主机同步、官方响应式能力复查与底层门禁补挂，避免被 connection 等待窗口推迟
       styleStore.setNativeResponsiveUi(detectNativeResponsiveUi(ctx))
       syncTrustedHosts()
-      const webServer = (typeof ctx.get === 'function' ? ctx.get('webServer') : undefined) || ctx.webServer
+      const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : ctx.webServer
       if (webServer?.server) {
         setGatewaySecret(webServer.server, gatewaySecret)
         setAdmissionSecret(webServer.server, admissionSecret)
