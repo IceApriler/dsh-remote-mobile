@@ -712,8 +712,9 @@ Steps:
 **Answer**: This is not Tailscale or the phone browser. It is caused by DSH's official directory-picker "local vs remote" detection:
 
 1. **The workspace directory lives on the PC**: DSH's "Select folder" chooses a directory on the machine running DSH, not on the phone. A phone browser cannot open the PC's native file chooser.
-2. **Auto decides only from the boot environment**: `dsh-host-directory-picker-auto` checks `webServer.host` at startup. With a `127.0.0.1` core, no SSH launch, and a desktop session, it selects `native`, which opens the PC's macOS / Windows folder chooser.
-3. **The secure proxy makes remote requests look local**: this plugin keeps the DSH core on `127.0.0.1:3080` and serves remote clients through the `0.0.0.0:3081` secure proxy. When a phone reaches 3081 over Tailscale, the core still sees a loopback request, so auto assumes the operator is sitting at the PC and opens the native chooser there. The phone cannot render that host-side window and simply waits.
+2. **Auto decides from the boot environment and DSH's own trusted hosts**: `dsh-host-directory-picker-auto` checks `webServer.host`, DSH's own `connection.trustedHosts` (`allowsRemoteAuthorities`), and SSH launch at startup. With a `127.0.0.1` core, no non-loopback authority in DSH's `connection.trustedHosts`, no SSH launch, and a desktop session, it selects `native`, which opens the PC's macOS / Windows folder chooser.
+   - **Note**: If you already configured a Tailscale MagicDNS or reverse-proxy domain in **DSH's own `connection.trustedHosts`** (or via `--trusted-host`), DSH resolves to `browse` automatically and **no directory-picker patch is needed**. Conversely, adding a domain only in this plugin's trusted-hosts setting affects the Host fence and does not change DSH's boot-time picker resolution.
+3. **The secure proxy makes remote requests look local**: this plugin keeps the DSH core on `127.0.0.1:3080` and serves remote clients through the `0.0.0.0:3081` secure proxy. When a phone reaches 3081 over Tailscale without a remote host configured in DSH's `connection.trustedHosts`, auto assumes the operator is sitting at the PC and opens the native chooser there. The phone cannot render that host-side window and simply waits.
 
 **Fix (One-click in Web UI recommended, or manual configuration)**:
 

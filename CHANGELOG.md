@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.1] - 2026-12-14
+
+### Fixed (修复目录选择器在已解析为 `browse` 时的误报及非 `web` profile 写错配置路径，fixes #16)
+
+- **按真实运行时能力判定目录选择器（`src/bridge/directory-picker.ts`）**：
+  - `inspectRuntimeDirectoryPicker()` 优先读取官方服务 `ctx.get('directoryPicker')?.capability()?.kind`；当 `kind === 'browse'` 时（例如用户在 DSH 自身的 `connection.trustedHosts` 配置了 Tailscale MagicDNS 或反代域名，DSH `auto` 已自动解析为 `browse`）直接判定 `runtimeActive: true`、`needsWarning: false`，不再将「`auto` 处于启用态」误判为 `native`；
+  - 兜底路径同步识别 `connection.allowsRemoteAuthorities === true` 以及 `auto` 动态挂载的内存 `directory-picker-browse` 条目；
+  - 修正 `restartRequired` 语义：当 DSH `auto` 自身已解析为 `browse` 且未写入插件补丁时，`restartRequired` 保持 `false`，避免误导用户重启。
+- **Patch 写入路径跟随当前运行 Profile（`src/bridge/directory-picker.ts`）**：
+  - `resolveDirectoryPickerPatchPath()` 改为按优先级解析：`显式路径` > 运行时 `ctx.get('profileContext')?.patchPath`（或 `dir`） > 环境变量 `DSH_PROFILE_DIR` > 环境变量 `DSH_PROFILE` > 兜底 `profiles/web/cordis.patch.yml`，修复 DSH Desktop（`profiles/desktop`）及自定义 profile 下误写入 `profiles/web` 的问题。
+- **文档与测试（`README.md`, `README_EN.md`, `test/directory-picker.test.js`）**：
+  - 更新中英文 README Q12，说明 DSH `auto` 同时参考 `connection.trustedHosts`（`allowsRemoteAuthorities`），并区分 DSH 自身配置与插件白名单的作用边界；
+  - 补充 `directoryPicker.capability()`、`allowsRemoteAuthorities` 及 `profileContext` / `DSH_PROFILE_DIR` / `DSH_PROFILE` 路径解析回归测试。
+
+---
+
 ## [1.12.0] - 2026-12-09
 
 ### Added (全面兼容 DSH 0.2.3+ 新版鉴权与响应式架构)

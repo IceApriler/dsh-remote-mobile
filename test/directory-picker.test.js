@@ -10,6 +10,7 @@ import {
   getDirectoryPickerStatus,
   enableDirectoryPickerBrowse,
   disableDirectoryPickerBrowse,
+  resolveDirectoryPickerPatchPath,
 } from '../lib/bridge/directory-picker.js'
 import { SessionStore } from '../lib/auth/token.js'
 import { createRoutes } from '../lib/routes/api.js'
@@ -227,6 +228,106 @@ test('目录选择器（directory-picker）检测与幂等去重补丁测试', a
 
     bindDirectoryPickerRuntime(null, () => true)
     rmSync(tmpFile, { force: true })
+  })
+
+  await t.test('Issue #16：DSH auto 已解析为 browse（directoryPicker.capability / allowsRemoteAuthorities）时不再误报 needsWarning 或 restartRequired', () => {
+    const tmpFile = `/tmp/dsh-dir-picker-issue16-${Date.now()}.yml`
+    writeFileSync(
+      tmpFile,
+      "- insert:\n    - id: remote-mobile\n      name: 'dsh-remote-mobile'\n",
+      'utf8'
+    )
+
+    // 场景 1：auto 仍在启用，但官方 directoryPicker.capability().kind === 'browse'
+    const mockCtxCapBrowse = {
+      get(name) {
+        if (name === 'directoryPicker') {
+          return { capability: () => ({ kind: 'browse' }) }
+        }
+        if (name === 'loader') {
+          return {
+            entries: () => [
+              { id: 'directory-picker', options: { name: '@deepseek-ai/dsh-host-directory-picker-auto' }, disabled: false },
+              { id: 'ui-directory-picker-browse', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-browse' }, disabled: false },
+            ],
+          }
+        }
+        return undefined
+      },
+    }
+    bindDirectoryPickerRuntime(mockCtxCapBrowse, () => true)
+    const statusCap = getDirectoryPickerStatus(tmpFile)
+    assert.equal(statusCap.patchEnabled, false)
+    assert.equal(statusCap.runtimeActive, true)
+    assert.equal(statusCap.needsWarning, false)
+    assert.equal(statusCap.restartRequired, false)
+
+    // 场景 2：无 directoryPicker 服务，但 auto 在内存挂载了 browse 或 connection.allowsRemoteAuthorities === true
+    const mockCtxRemoteAuth = {
+      get(name) {
+        if (name === 'connection') return { allowsRemoteAuthorities: true }
+        if (name === 'loader') {
+          return {
+            entries: () => [
+              { id: 'directory-picker', options: { name: '@deepseek-ai/dsh-host-directory-picker-auto' }, disabled: false },
+            ],
+          }
+        }
+        return undefined
+      },
+    }
+    bindDirectoryPickerRuntime(mockCtxRemoteAuth, () => true)
+    const statusRemote = getDirectoryPickerStatus(tmpFile)
+    assert.equal(statusRemote.runtimeActive, true)
+    assert.equal(statusRemote.needsWarning, false)
+    assert.equal(statusRemote.restartRequired, false)
+
+    bindDirectoryPickerRuntime(null, () => true)
+    rmSync(tmpFile, { force: true })
+  })
+
+  await t.test('Issue #16：resolveDirectoryPickerPatchPath 优先跟随当前 profileContext / DSH_PROFILE_DIR / DSH_PROFILE', () => {
+    const prevProfileDir = process.env.DSH_PROFILE_DIR
+    const prevProfile = process.env.DSH_PROFILE
+    try {
+      delete process.env.DSH_PROFILE_DIR
+      delete process.env.DSH_PROFILE
+
+      // 1. 优先读取运行时 profileContext.patchPath（如 DSH Desktop 的 profiles/desktop）
+      const desktopCtx = {
+        get(name) {
+          if (name === 'profileContext') {
+            return {
+              name: 'desktop',
+              dir: '/mock/harness/profiles/desktop',
+              patchPath: '/mock/harness/profiles/desktop/cordis.patch.yml',
+            }
+          }
+          return undefined
+        },
+      }
+      assert.equal(
+        resolveDirectoryPickerPatchPath(undefined, desktopCtx),
+        '/mock/harness/profiles/desktop/cordis.patch.yml'
+      )
+
+      // 2. 其次读取 DSH_PROFILE_DIR
+      process.env.DSH_PROFILE_DIR = '/mock/env/profiles/custom'
+      assert.equal(
+        resolveDirectoryPickerPatchPath(undefined, null),
+        '/mock/env/profiles/custom/cordis.patch.yml'
+      )
+
+      // 3. 再次读取 DSH_PROFILE
+      delete process.env.DSH_PROFILE_DIR
+      process.env.DSH_PROFILE = 'desktop'
+      assert.ok(resolveDirectoryPickerPatchPath(undefined, null).endsWith('/profiles/desktop/cordis.patch.yml'))
+    } finally {
+      if (prevProfileDir === undefined) delete process.env.DSH_PROFILE_DIR
+      else process.env.DSH_PROFILE_DIR = prevProfileDir
+      if (prevProfile === undefined) delete process.env.DSH_PROFILE
+      else process.env.DSH_PROFILE = prevProfile
+    }
   })
 
   await t.test('POST /api/remote-mobile/directory-picker 路由开启与关闭闭环', async () => {

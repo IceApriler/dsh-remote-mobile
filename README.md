@@ -713,8 +713,9 @@ npx -y dsh-remote-mobile@latest code                   # 直接用发布版
 **答**：这不是 Tailscale 或手机浏览器的问题，而是 DSH 官方目录选择器的“本机/远程”判定导致的：
 
 1. **工作区目录在 PC 上**：DSH 的“选择文件夹”选的是运行 DSH 的电脑上的目录，不是手机本地目录。手机浏览器无法直接弹出 PC 的系统文件选择器。
-2. **auto 只按启动环境判定**：`dsh-host-directory-picker-auto` 在启动时检查 `webServer.host`。当核心绑定 `127.0.0.1`、非 SSH 启动且系统有桌面时，它判定为 `native`，调用 PC 的 macOS / Windows 原生目录选择器。
-3. **安全接入代理让远程请求看起来像本机**：本插件让 DSH 核心保持 `127.0.0.1:3080`，由 `0.0.0.0:3081` 安全接入代理对外服务。手机通过 Tailscale 访问 3081 时，核心收到的仍是回环请求，auto 误判“操作者就坐在 PC 前”，于是把 native 窗口弹在 PC 上；手机端不会渲染这个系统窗口，只会等待。
+2. **auto 按启动环境与 DSH 自身可信 Host 判定**：`dsh-host-directory-picker-auto` 在启动时综合检查 `webServer.host`、`connection.trustedHosts`（`allowsRemoteAuthorities`）以及是否经 SSH 启动。当核心绑定 `127.0.0.1`、DSH 自身的 `connection.trustedHosts` 未配置非回环域名、非 SSH 启动且系统有桌面时，它判定为 `native`，调用 PC 的 macOS / Windows 原生目录选择器。
+   - **提示**：如果你已在 **DSH 自身的 `connection.trustedHosts`**（或启动参数 `--trusted-host`）中配置了 Tailscale MagicDNS 或反代域名，DSH 会自动解析为 `browse`，**无需额外写入任何目录选择器补丁**；反之，仅填在**本插件设置**里的受信任域名白名单只影响 Host 围栏，不会改变 DSH 目录选择器的启动判定。
+3. **安全接入代理让远程请求看起来像本机**：本插件让 DSH 核心保持 `127.0.0.1:3080`，由 `0.0.0.0:3081` 安全接入代理对外服务。手机通过 Tailscale 访问 3081 时，核心收到的仍是回环请求，若未在 DSH 侧声明远程 `trustedHosts`，auto 会误判“操作者就坐在 PC 前”，于是把 native 窗口弹在 PC 上；手机端不会渲染这个系统窗口，只会等待。
 
 **修复（推荐一键开启，也支持手动配置）**：
 

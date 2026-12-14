@@ -57,12 +57,14 @@ export interface DirectoryPickerPatchInspection {
 }
 
 export interface DirectoryPickerRuntimeInspection {
-  /** 是否能够从 Cordis loader 探测到目录选择器相关条目 */
+  /** 是否能够从 Cordis loader 或 directoryPicker 服务探测到目录选择器状态 */
   detected: boolean
-  /** 运行时中 `browse` 目录选择器（前后端）是否已激活生效 */
+  /** 运行时中 `browse` 目录选择器是否已激活生效 */
   browseActive: boolean
   /** 运行时中 `auto` 目录选择器是否仍处于启用状态 */
   autoActive: boolean
+  /** 运行时中 `auto` 目录选择器是否被显式禁用（通常由本插件补丁写入 disabled: true 引起） */
+  autoDisabledInRuntime?: boolean
   /** 运行时中 `ui-directory-picker-browse` 是否已激活（DSH 0.2.3+ web-app bundle 默认自带） */
   uiBrowseActive?: boolean
 }
@@ -99,13 +101,42 @@ export function bindDirectoryPickerRuntime(ctx: any, isLoopbackCore?: () => bool
 }
 
 /**
- * 定位当前 DSH 的 web profile `cordis.patch.yml` 路径
+ * 定位当前运行中 DSH Profile 的 `cordis.patch.yml` 路径
  *
- * 优先使用 `~/.dsh/profiles/web/cordis.patch.yml`；若存在其他单 profile 则按优先级兜底。
+ * 优先级：
+ * 1. 显式传入的 customPath；
+ * 2. 运行时官方服务 `ctx.get('profileContext')` 提供的 `patchPath` / `dir`（兼容 web / desktop / 自定义 profile）；
+ * 3. 环境变量 `DSH_PROFILE_DIR`（`<DSH_PROFILE_DIR>/cordis.patch.yml`）；
+ * 4. 环境变量 `DSH_PROFILE`（`<DSH_HOME>/profiles/<DSH_PROFILE>/cordis.patch.yml`）；
+ * 5. 兜底 `~/.dsh/profiles/web/cordis.patch.yml` 或已存在的其他单 profile。
  */
-export function resolveDirectoryPickerPatchPath(customPath?: string): string {
+export function resolveDirectoryPickerPatchPath(customPath?: string, ctx: any = boundCtx): string {
   if (customPath && typeof customPath === 'string') return customPath
 
+  // 1. 优先从 Cordis 运行时 profileContext 读取当前 profile 的精确 patch 路径
+  try {
+    const profileCtx = typeof ctx?.get === 'function' ? ctx.get('profileContext') : undefined
+    if (profileCtx && typeof profileCtx === 'object') {
+      if (typeof profileCtx.patchPath === 'string' && profileCtx.patchPath.trim()) {
+        return profileCtx.patchPath.trim()
+      }
+      if (typeof profileCtx.dir === 'string' && profileCtx.dir.trim()) {
+        return join(profileCtx.dir.trim(), 'cordis.patch.yml')
+      }
+    }
+  } catch {}
+
+  // 2. 其次读取启动环境变量 DSH_PROFILE_DIR / DSH_PROFILE
+  const envProfileDir = process.env.DSH_PROFILE_DIR?.trim()
+  if (envProfileDir) {
+    return join(envProfileDir, 'cordis.patch.yml')
+  }
+  const envProfileName = process.env.DSH_PROFILE?.trim()
+  if (envProfileName) {
+    return join(DSH_HOME, 'profiles', envProfileName, 'cordis.patch.yml')
+  }
+
+  // 3. 兜底默认 web profile 或已有单 profile
   const webPatch = join(DSH_HOME, 'profiles', 'web', 'cordis.patch.yml')
   if (existsSync(webPatch)) return webPatch
 
@@ -370,50 +401,104 @@ export function inspectDirectoryPickerPatchContent(content: string): DirectoryPi
 }
 
 /**
- * 检查 Cordis 运行时 loader 中的目录选择器插件激活状态
+ * 检查 Cordis 运行时目录选择器的真实激活状态：
+ * 1. 优先读取官方服务 `ctx.get('directoryPicker')?.capability()?.kind`（最权威真源，
+ *    覆盖 auto 按 `connection.trustedHosts` / 非回环绑定 / SSH 自动解析为 `browse` 的所有场景）；
+ * 2. 结合 `loader.entries()` 识别 `auto`、`directory-picker-browse`、`ui-directory-picker-browse` 条目状态；
+ *    注意：`auto` 在 DSH 0.2.3+ 解析为 `browse` 时会在内存树中动态挂载 `directory-picker-browse`
+ *    同时保持 `auto` 自身启用，因此不能再将 `autoActive === true` 等同于 `native`。
  */
 export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPickerRuntimeInspection {
   try {
-    const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : ctx?.loader
-    if (!loader || typeof loader.entries !== 'function') {
-      return { detected: false, browseActive: false, autoActive: false }
-    }
+    // 1. 优先读取 directoryPicker 服务的真实能力声明
+    let capabilityKind: string | undefined
+    try {
+      const pickerService = typeof ctx?.get === 'function' ? ctx.get('directoryPicker') : undefined
+      if (pickerService && typeof pickerService.capability === 'function') {
+        const cap = pickerService.capability()
+        if (cap && typeof cap.kind === 'string') {
+          capabilityKind = cap.kind
+        }
+      }
+    } catch {}
 
-    const entries = [...loader.entries()]
+    // 2. 同步扫描 loader 条目（兼容旧版及识别 uiBrowseActive / autoActive / autoDisabledInRuntime）
+    const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : undefined
     let sawPickerEntry = false
     let autoActive = false
+    let autoDisabledInRuntime = false
     let hostBrowseActive = false
     let uiBrowseActive = false
 
-    for (const entry of entries) {
-      try {
-        const id = typeof entry?.id === 'string' ? entry.id : ''
-        const name = typeof entry?.options?.name === 'string' ? entry.options.name : ''
-        const disabled = Boolean(entry?.disabled)
+    if (loader && typeof loader.entries === 'function') {
+      const entries = [...loader.entries()]
+      for (const entry of entries) {
+        try {
+          const id = typeof entry?.id === 'string' ? entry.id : ''
+          const name = typeof entry?.options?.name === 'string' ? entry.options.name : ''
+          const disabled = Boolean(entry?.disabled)
 
-        if (id === AUTO_DIRECTORY_PICKER_ID || name === AUTO_DIRECTORY_PICKER_PKG) {
-          sawPickerEntry = true
-          if (!disabled) autoActive = true
-        }
-        if (id === HOST_DIRECTORY_PICKER_BROWSE_ID || name === HOST_DIRECTORY_PICKER_BROWSE_PKG) {
-          sawPickerEntry = true
-          if (!disabled) hostBrowseActive = true
-        }
-        if (id === UI_DIRECTORY_PICKER_BROWSE_ID || name === UI_DIRECTORY_PICKER_BROWSE_PKG) {
-          sawPickerEntry = true
-          if (!disabled) uiBrowseActive = true
-        }
-      } catch {}
+          if (id === AUTO_DIRECTORY_PICKER_ID || name === AUTO_DIRECTORY_PICKER_PKG) {
+            sawPickerEntry = true
+            if (disabled) autoDisabledInRuntime = true
+            else autoActive = true
+          }
+          if (id === HOST_DIRECTORY_PICKER_BROWSE_ID || name === HOST_DIRECTORY_PICKER_BROWSE_PKG) {
+            sawPickerEntry = true
+            if (!disabled) hostBrowseActive = true
+          }
+          if (id === UI_DIRECTORY_PICKER_BROWSE_ID || name === UI_DIRECTORY_PICKER_BROWSE_PKG) {
+            sawPickerEntry = true
+            if (!disabled) uiBrowseActive = true
+          }
+        } catch {}
+      }
     }
 
-    if (!sawPickerEntry) {
+    // 3. 若能读取到真实能力声明，以能力声明为准
+    if (capabilityKind === 'browse') {
+      return {
+        detected: true,
+        browseActive: true,
+        autoActive,
+        autoDisabledInRuntime,
+        uiBrowseActive,
+      }
+    }
+    if (capabilityKind === 'native') {
+      return {
+        detected: true,
+        browseActive: false,
+        autoActive,
+        autoDisabledInRuntime,
+        uiBrowseActive,
+      }
+    }
+
+    // 4. 若无能力服务，检查 connection.allowsRemoteAuthorities（DSH 0.2.3+ auto 据此解析为 browse）
+    let allowsRemoteAuthorities = false
+    try {
+      const conn = typeof ctx?.get === 'function' ? ctx.get('connection') : undefined
+      if (conn && conn.allowsRemoteAuthorities === true) {
+        allowsRemoteAuthorities = true
+      }
+    } catch {}
+
+    if (!sawPickerEntry && !allowsRemoteAuthorities) {
       return { detected: false, browseActive: false, autoActive: false }
     }
 
+    // 只要 hostBrowseActive 与 uiBrowseActive 均激活（含 auto 动态挂载的内存 browse），
+    // 或 auto 激活且 connection.allowsRemoteAuthorities 为真，即说明当前已经是 browse 模式。
+    const browseActive =
+      (hostBrowseActive && uiBrowseActive) ||
+      (autoActive && allowsRemoteAuthorities)
+
     return {
       detected: true,
-      browseActive: hostBrowseActive && uiBrowseActive && !autoActive,
+      browseActive,
       autoActive,
+      autoDisabledInRuntime,
       uiBrowseActive,
     }
   } catch {
@@ -685,9 +770,16 @@ export function getDirectoryPickerStatus(customPatchPath?: string): DirectoryPic
     : patchInfo.configured
   const patchPartial = !patchEnabled && (patchInfo.autoDisabled || patchInfo.hostBrowseInserted || patchInfo.uiBrowseInserted)
 
-  // 若运行时 loader 可探测到目录选择器条目，则以 loader 实际状态为准；否则以配置文件状态为准
+  // 若运行时可探测到目录选择器状态，则以运行时实际状态为准；否则以配置文件状态为准
   const runtimeActive = runtimeInfo.detected ? runtimeInfo.browseActive : patchEnabled
-  const restartRequired = runtimeInfo.detected ? patchEnabled !== runtimeInfo.browseActive : false
+  // 仅当配置文件与运行时状态真实不一致时才提示需要重启：
+  // 1. 已写入补丁（patchEnabled）但运行时仍未切到 browse；
+  // 2. 已移除补丁（!patchEnabled）且当前运行时是由补丁禁用 auto 换上的 browse（autoDisabledInRuntime）。
+  // 若 DSH 自身已解析为 browse（未禁用 auto），则无需补丁也无需重启，restartRequired 为 false。
+  const restartRequired = runtimeInfo.detected
+    ? (patchEnabled && !runtimeInfo.browseActive) ||
+      (!patchEnabled && runtimeInfo.browseActive && Boolean(runtimeInfo.autoDisabledInRuntime))
+    : false
 
   // 当核心绑定在本地回环（如默认 proxy 模式）且既未在配置中开启 browse、运行时也未激活 browse 时，展示醒目提醒
   const needsWarning = isLoopback && !patchEnabled && !runtimeActive
