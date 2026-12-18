@@ -44,8 +44,8 @@ function createFakeCtx(webServer) {
 test('DSH 路由契约与生命周期测试', async (t) => {
   const routes = createRoutes({}, {})
 
-  await t.test('19 条路由全部使用 exact 契约', () => {
-    assert.equal(routes.length, 19)
+  await t.test('20 条路由全部使用 exact 契约', () => {
+    assert.equal(routes.length, 20)
     assert.ok(routes.every((route) => route.kind === 'exact'))
   })
 
@@ -55,7 +55,7 @@ test('DSH 路由契约与生命周期测试', async (t) => {
 
     registerWebRoutes(ctx, routes)
 
-    assert.equal(webServer.exact.size, 19)
+    assert.equal(webServer.exact.size, 20)
     assert.equal(webServer.prefixes.size, 0)
     // DSH 0.2.3+ WebServer 路由默认 auth='required'，插件路由必须显式声明 auth='anonymous' 交由插件门禁鉴权
     for (const registered of webServer.exact.values()) {
@@ -76,7 +76,7 @@ test('DSH 路由契约与生命周期测试', async (t) => {
     firstCtx.dispose()
     registerWebRoutes(createFakeCtx(webServer), routes)
 
-    assert.equal(webServer.exact.size, 19)
+    assert.equal(webServer.exact.size, 20)
     assert.equal(webServer.prefixes.size, 0)
   })
 
@@ -110,7 +110,7 @@ test('DSH 路由契约与生命周期测试', async (t) => {
     }
 
     registerWebRoutes(ctx, routes)
-    assert.equal(webServer.exact.size, 19)
+    assert.equal(webServer.exact.size, 20)
 
     cleanups.forEach((cleanup) => cleanup())
     assert.equal(webServer.exact.size, 0)

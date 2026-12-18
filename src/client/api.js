@@ -66,6 +66,13 @@ export function updateProxyConfig(payload) {
   });
 }
 
+export function retryGatewayApi() {
+  return safeFetchJson(RM_API_BASE + 'retry-gateway', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 export function updatePreferredLanInterface(preferredLanInterface) {
   return safeFetchJson(RM_API_BASE + 'update-options', {
     method: 'POST',

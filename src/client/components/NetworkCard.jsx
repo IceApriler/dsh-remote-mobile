@@ -5,7 +5,7 @@ import { t } from '../i18n.js';
 /**
  * 卡片 1: 网络接入地址与免密直连管理 (支持中英文国际化与高危醒目警示)
  */
-export function NetworkCard({ status, toggleTailscale, toggleLan, changeLanInterface, copyText, lang }) {
+export function NetworkCard({ status, toggleTailscale, toggleLan, changeLanInterface, retryGateway, isRetryingGateway, copyText, lang }) {
   const tsHost = status.tailscaleIp || '100.x.y.z';
   const lanHost = status.lanIp || '127.0.0.1';
   const port = resolveAccessPort(status);
@@ -50,29 +50,81 @@ export function NetworkCard({ status, toggleTailscale, toggleLan, changeLanInter
         {t('netCardDesc', lang)}
       </div>
 
-      {/* 安全接入代理未就绪或端口冲突错误横幅 */}
-      {status?.proxy?.mode === 'proxy' && status.proxy.running === false ? (
-        <div
-          style={{
-            background: 'rgba(239, 68, 68, 0.12)',
-            border: '1px solid rgba(239, 68, 68, 0.35)',
-            borderRadius: '8px',
-            padding: '10px 12px',
-            marginBottom: '16px',
-            fontSize: '12px',
-            color: 'var(--dsw-alias-label-error, #ef4444)',
-            lineHeight: '1.5',
-            textAlign: 'left',
-          }}
-        >
-          <strong>⚠️ {lang === 'en' ? 'Secure Proxy Not Ready' : '安全接入代理未就绪'}</strong>
-          <div>
-            {status.proxy.error
-              ? `${lang === 'en' ? 'Failure reason: ' : '启动失败：'}${status.proxy.error}`
-              : (lang === 'en' ? 'Secure proxy is initializing or failed to bind port. External devices cannot connect currently.' : '安全接入代理正在启动或端口绑定失败，外部手机设备当前暂时无法连接。')}
+      {/* 安全接入代理未就绪或启动失败提示横幅（区分启动重试中 / EADDRNOTAVAIL / EADDRINUSE） */}
+      {status?.proxy?.mode === 'proxy' && status.proxy.running === false ? (() => {
+        const isStartingOnly = Boolean(status.proxy.retrying) && !status.proxy.error;
+        const isAddrNotAvail =
+          status.proxy.errorCode === 'EADDRNOTAVAIL' ||
+          String(status.proxy.error || '').includes('EADDRNOTAVAIL');
+        const tipText = isAddrNotAvail
+          ? (lang === 'en'
+              ? 'Tip: The configured listen address is not currently assigned to this host (e.g. Tailscale/virtual NIC is still initializing). Auto-recovery is running in the background; we recommend setting listen address to 0.0.0.0 and restricting access via firewall.'
+              : '排查建议：当前监听地址尚未分配到本机网卡（可能是 Tailscale / 虚拟网卡休眠唤醒尚未就绪），后台会自动检测并恢复；建议将监听地址改回 0.0.0.0 并通过防火墙限制来源。')
+          : (lang === 'en'
+              ? 'Tip: Check whether the secure proxy port (default 3081) is in use or inspect background logs.'
+              : '排查建议：请检查安全接入代理端口（默认 3081）是否被其他进程占用，或检查后台终端日志。');
+        return (
+          <div
+            style={{
+              background: isStartingOnly ? 'rgba(59, 130, 246, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+              border: isStartingOnly ? '1px solid rgba(59, 130, 246, 0.35)' : '1px solid rgba(239, 68, 68, 0.35)',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              marginBottom: '16px',
+              fontSize: '12px',
+              color: isStartingOnly
+                ? 'var(--dsw-alias-brand-primary, #3b82f6)'
+                : 'var(--dsw-alias-label-error, #ef4444)',
+              lineHeight: '1.5',
+              textAlign: 'left',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+              <strong>
+                {isStartingOnly
+                  ? (lang === 'en' ? '⏳ Secure Proxy Starting...' : '⏳ 安全接入代理正在启动...')
+                  : `⚠️ ${lang === 'en' ? 'Secure Proxy Not Ready' : '安全接入代理未就绪'}`}
+              </strong>
+              {!isStartingOnly && typeof retryGateway === 'function' ? (
+                <button
+                  type="button"
+                  disabled={Boolean(isRetryingGateway)}
+                  onClick={retryGateway}
+                  style={{
+                    padding: '3px 10px',
+                    borderRadius: '6px',
+                    border: '1px solid currentColor',
+                    background: 'transparent',
+                    color: 'inherit',
+                    fontSize: '11px',
+                    fontWeight: '600',
+                    cursor: isRetryingGateway ? 'not-allowed' : 'pointer',
+                    opacity: isRetryingGateway ? 0.6 : 1,
+                  }}
+                >
+                  {isRetryingGateway
+                    ? (lang === 'en' ? 'Retrying...' : '重试中...')
+                    : (lang === 'en' ? '🔄 Retry Now' : '🔄 立即重试')}
+                </button>
+              ) : null}
+            </div>
+            <div style={{ marginTop: '4px' }}>
+              {isStartingOnly
+                ? (lang === 'en'
+                    ? 'Waiting for the listen address to become ready and binding the secure proxy...'
+                    : '正在等待监听地址就绪并自动重试绑定安全接入代理，请稍候...')
+                : status.proxy.error
+                  ? `${lang === 'en' ? 'Failure reason: ' : '启动失败：'}${status.proxy.error}`
+                  : (lang === 'en' ? 'Secure proxy is initializing or failed to bind port. External devices cannot connect currently.' : '安全接入代理正在启动或端口绑定失败，外部手机设备当前暂时无法连接。')}
+            </div>
+            {!isStartingOnly ? (
+              <div style={{ marginTop: '4px', fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #888)' }}>
+                {tipText}
+              </div>
+            ) : null}
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* 网络条目 1: Tailscale 虚拟私网 */}
       <div

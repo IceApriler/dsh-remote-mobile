@@ -388,6 +388,8 @@ export class SessionStore extends EventEmitter {
     port: 3080,
     corePort: 3080,
     error: null as string | null,
+    errorCode: null as string | null,
+    retrying: false,
   }
 
   constructor(options: SessionStoreOptions = {}) {
@@ -437,19 +439,43 @@ export class SessionStore extends EventEmitter {
     activePort: number,
     corePort: number,
     running = true,
-    error: string | null = null
+    error: string | null = null,
+    errorCode: string | null = null,
+    retrying = false
   ): void {
+    const prev = this.gatewayStatus
+    const changed =
+      prev.mode !== mode ||
+      prev.running !== running ||
+      prev.port !== activePort ||
+      prev.corePort !== corePort ||
+      prev.error !== error ||
+      prev.errorCode !== errorCode ||
+      prev.retrying !== retrying
     this.gatewayStatus = {
       mode,
       running,
       port: activePort,
       corePort,
       error,
+      errorCode,
+      retrying,
+    }
+    if (changed) {
+      this.emit('gateway-status-updated', { ...this.gatewayStatus })
     }
   }
 
   /** 获取安全接入代理完整运行状态对象 (供 /api/remote-mobile/status 消费) */
-  getGatewayStatus(): { mode: 'proxy' | 'direct'; running: boolean; port: number; corePort: number; error: string | null } {
+  getGatewayStatus(): {
+    mode: 'proxy' | 'direct'
+    running: boolean
+    port: number
+    corePort: number
+    error: string | null
+    errorCode: string | null
+    retrying: boolean
+  } {
     return { ...this.gatewayStatus }
   }
 

@@ -32,7 +32,7 @@ import {
 import { bindDirectoryPickerRuntime, getDirectoryPickerStatus } from './bridge/directory-picker.js'
 import { ensureCliLauncher, describeCliLauncher, isCliLauncherTestEnvironment } from './cli/launcher.js'
 import { detectServerMode } from './gateway/detector.js'
-import { GatewayServer } from './gateway/server.js'
+import { GatewayServer, isLocalBindHostAvailable } from './gateway/server.js'
 import {
   generateGatewaySecret,
   setGatewaySecret,
@@ -143,6 +143,9 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
   // 2. 接入 DSH Settings 服务 (命名空间: dsh-remote-mobile)
   bindDshSettings(ctx, store)
 
+  // 预留安全接入代理手动重试钩子（在第 6 步创建 GatewayServer 后绑定）
+  let retryGatewayHandler: (() => Promise<{ ok: boolean; error?: string; errorCode?: string | null }>) | null = null
+
   // 3. 挂载底座 WebServer 相关的门禁拦截与路由注册
   if (ctx.webServer) {
     if (ctx.webServer.server) {
@@ -155,7 +158,15 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
     // 注册插件专属的 HTTP & SSE API 路由。registerWebRoutes 会通过 ctx.effect
     // 收集 DSH WebServer 返回的撤销函数，保证插件重新激活/热重载时不残留路由。
     if (typeof ctx.webServer.register === 'function') {
-      registerWebRoutes(ctx, createRoutes(store, styleStore))
+      registerWebRoutes(
+        ctx,
+        createRoutes(store, styleStore, {
+          retryGateway: () =>
+            retryGatewayHandler
+              ? retryGatewayHandler()
+              : Promise.resolve({ ok: false, error: '当前运行模式未启用安全接入代理', errorCode: null }),
+        })
+      )
     }
   }
 
@@ -247,13 +258,24 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
 
   let gatewayServer: GatewayServer | null = null
   let gatewayReadyPromise: Promise<number> | null = null
+  let gatewayRecoveryTimer: ReturnType<typeof setInterval> | null = null
+  let disposed = false
+
+  const clearGatewayRecoveryTimer = () => {
+    if (gatewayRecoveryTimer) {
+      clearInterval(gatewayRecoveryTimer)
+      gatewayRecoveryTimer = null
+    }
+  }
 
   if (detection.mode === 'proxy') {
     const opts = store.getOptions()
+    const targetPort = opts.proxyPort ?? 3081
+    const targetHost = opts.proxyHost ?? '0.0.0.0'
     gatewayServer = new GatewayServer(
       {
-        port: opts.proxyPort ?? 3081,
-        host: opts.proxyHost ?? '0.0.0.0',
+        port: targetPort,
+        host: targetHost,
         corePort: detection.corePort,
         coreHost: detection.coreHost,
       },
@@ -262,36 +284,129 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
       ctx.logger
     )
 
-    // 初始标记为正在启动中
-    store.setActiveGatewayInfo('proxy', opts.proxyPort ?? 3081, detection.corePort, false)
-
-    gatewayReadyPromise = gatewayServer.start().then(({ port }) => {
+    const onGatewayStarted = (port: number) => {
+      clearGatewayRecoveryTimer()
       if (gatewayServer?.getServer()) {
         setGatewaySecret(gatewayServer.getServer(), gatewaySecret)
         setAdmissionSecret(gatewayServer.getServer(), admissionSecret)
       }
-      store.setActiveGatewayInfo('proxy', port, detection.corePort, true)
+      store.setActiveGatewayInfo('proxy', port, detection.corePort, true, null, null, false)
       syncTrustedHosts()
       return port
-    }).catch((err) => {
-      store.setActiveGatewayInfo('proxy', opts.proxyPort ?? 3081, detection.corePort, false, err?.message || String(err))
-      ctx.logger?.error?.('[dsh-remote-mobile] 安全接入代理启动失败:', err)
-      return opts.proxyPort ?? 3081
-    })
+    }
+
+    const scheduleBackgroundRecovery = () => {
+      if (disposed || gatewayRecoveryTimer || !gatewayServer) return
+      // 后台低频探测（10 秒一次）：一旦 Tailscale / 虚拟网卡地址回到本机，自动重新绑定恢复，无需重启 DSH
+      gatewayRecoveryTimer = setInterval(() => {
+        if (disposed || !gatewayServer) {
+          clearGatewayRecoveryTimer()
+          return
+        }
+        if (gatewayServer.getStatus() === 'running') {
+          clearGatewayRecoveryTimer()
+          return
+        }
+        if (gatewayServer.getStatus() === 'starting') return
+        if (!isLocalBindHostAvailable(targetHost)) return
+
+        ctx.logger?.info?.(
+          `[dsh-remote-mobile] 检测到监听地址 ${targetHost} 已就绪，正在后台自动恢复安全接入代理...`
+        )
+        gatewayServer
+          .start({ retryOnAddrNotAvail: false })
+          .then(({ port }) => {
+            onGatewayStarted(port)
+          })
+          .catch((err: any) => {
+            const code = typeof err?.code === 'string' ? err.code : gatewayServer?.getLastErrorCode() ?? null
+            store.setActiveGatewayInfo(
+              'proxy',
+              targetPort,
+              detection.corePort,
+              false,
+              err?.message || String(err),
+              code,
+              code === 'EADDRNOTAVAIL'
+            )
+          })
+      }, 10_000)
+      if (typeof (gatewayRecoveryTimer as any)?.unref === 'function') {
+        ;(gatewayRecoveryTimer as any).unref()
+      }
+    }
+
+    retryGatewayHandler = async () => {
+      if (disposed || !gatewayServer) {
+        return { ok: false, error: '插件已卸载或代理未初始化', errorCode: null }
+      }
+      if (gatewayServer.getStatus() === 'running') {
+        return { ok: true, errorCode: null }
+      }
+      store.setActiveGatewayInfo('proxy', targetPort, detection.corePort, false, null, null, true)
+      try {
+        const { port } = await gatewayServer.start({ retryOnAddrNotAvail: false })
+        onGatewayStarted(port)
+        return { ok: true, errorCode: null }
+      } catch (err: any) {
+        const code = typeof err?.code === 'string' ? err.code : gatewayServer.getLastErrorCode() ?? null
+        const willAutoRecover = code === 'EADDRNOTAVAIL'
+        store.setActiveGatewayInfo(
+          'proxy',
+          targetPort,
+          detection.corePort,
+          false,
+          err?.message || String(err),
+          code,
+          willAutoRecover
+        )
+        if (willAutoRecover) scheduleBackgroundRecovery()
+        return { ok: false, error: err?.message || String(err), errorCode: code }
+      }
+    }
+
+    // 初始标记为正在启动中
+    store.setActiveGatewayInfo('proxy', targetPort, detection.corePort, false, null, null, true)
+
+    gatewayReadyPromise = gatewayServer
+      .start()
+      .then(({ port }) => onGatewayStarted(port))
+      .catch((err: any) => {
+        const code = typeof err?.code === 'string' ? err.code : gatewayServer?.getLastErrorCode() ?? null
+        const willAutoRecover = code === 'EADDRNOTAVAIL'
+        store.setActiveGatewayInfo(
+          'proxy',
+          targetPort,
+          detection.corePort,
+          false,
+          err?.message || String(err),
+          code,
+          willAutoRecover
+        )
+        ctx.logger?.error?.('[dsh-remote-mobile] 安全接入代理启动失败:', err)
+        if (willAutoRecover) {
+          ctx.logger?.warn?.(
+            `[dsh-remote-mobile] 监听地址 ${targetHost} 暂不可用 (EADDRNOTAVAIL)，已启动后台自动恢复监听；地址就绪后将自动绑定，无需重启 DSH。`
+          )
+          scheduleBackgroundRecovery()
+        }
+        return targetPort
+      })
   } else {
-    store.setActiveGatewayInfo('direct', detection.corePort, detection.corePort, true)
+    store.setActiveGatewayInfo('direct', detection.corePort, detection.corePort, true, null, null, false)
     gatewayReadyPromise = Promise.resolve(detection.corePort)
   }
 
   // 7. 服务就绪时输出提示横幅与接入地址
   let printed = false
-  let disposed = false
   let timer1: ReturnType<typeof setTimeout> | null = null
   let timer2: ReturnType<typeof setTimeout> | null = null
 
   const cleanupGateway = () => {
     if (disposed) return
     disposed = true
+    clearGatewayRecoveryTimer()
+    retryGatewayHandler = null
     if (timer1) {
       clearTimeout(timer1)
       timer1 = null
@@ -432,9 +547,17 @@ export function apply(ctx: any, config: SessionStoreOptions = {}): void {
             console.log(`│   • 代理入口:   http://${localProxyHost}:${activePort}`)
             console.log(`│     本机直连不校验配对码/长期密码`)
           }
+        } else if (proxyStatus.retrying && !proxyStatus.error) {
+          console.log(`│ ⏳ 安全接入代理正在等待监听地址 ${proxyHost}:${opts.proxyPort ?? 3081} 就绪并自动重试...`)
+          console.log(`│ 电脑本机浏览器仍可直接访问:`)
+          console.log(`│   • 本机回环:   http://127.0.0.1:${corePort}`)
         } else {
           console.log(`│ ⚠️ 安全接入代理未成功启动: ${proxyStatus.error || '端口占用'}`)
-          console.log(`│ 外部手机设备当前暂时无法连接，请检查 ${opts.proxyPort ?? 3081} 端口占用`)
+          if (proxyStatus.errorCode === 'EADDRNOTAVAIL') {
+            console.log(`│ 监听地址 ${proxyHost} 当前未分配到本机网卡，后台将每 10 秒自动检测并恢复，无需重启 DSH`)
+          } else {
+            console.log(`│ 外部手机设备当前暂时无法连接，请检查 ${opts.proxyPort ?? 3081} 端口占用`)
+          }
           console.log(`│ 电脑本机浏览器仍可直接访问:`)
           console.log(`│   • 本机回环:   http://127.0.0.1:${corePort}`)
         }

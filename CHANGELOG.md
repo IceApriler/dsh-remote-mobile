@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.2] - 2026-12-18
+
+### Fixed (修复 `proxyHost` 绑定 Tailscale/动态虚拟网卡时概率性 `EADDRNOTAVAIL` 无重试无恢复的问题，fixes #17)
+
+- **`EADDRNOTAVAIL` 瞬态指数退避重试与错误码契约（`src/gateway/server.ts`, `src/auth/token.ts`）**：
+  - `GatewayServer.start()` 遇到 `EADDRNOTAVAIL`（如系统休眠唤醒/开机时 Tailscale 尚未将地址回填到虚拟网卡）时不再直接进入终态 `error`，而是保持 `status = 'starting'`、不换端口，按指数退避序列（默认 `[250, 500, 1000, 2000, 4000, 4000, 4000]` ms，累计约 15.75s）自动重试；`close()` 可随时中止退避等待，不泄漏定时器；
+  - 支持 `start({ retryOnAddrNotAvail: false })` 供手动重试与后台探测毫秒级快速返回；
+  - `gatewayStatus` 新增 `errorCode`（如 `'EADDRNOTAVAIL'` / `'EADDRINUSE'`）与 `retrying` 字段，状态变更时触发 `gateway-status-updated` 事件。
+- **后台自动恢复、手动重试接口与 SSE 实时通知（`src/index.ts`, `src/routes/api.ts`, `src/client/index.jsx`）**：
+  - 启动期退避耗尽仍为 `EADDRNOTAVAIL` 时，守住用户设定的监听边界（不静默扩面到 `0.0.0.0`），启动每 10 秒低频检测 `isLocalBindHostAvailable(proxyHost)`，地址回到本机后自动重新绑定、更新状态并经 SSE 推送给前端，**无需重启 DSH**；
+  - 新增 `POST /api/remote-mobile/retry-gateway` 路由（非 POST 返回 405），支持随时手动触发代理重连；
+  - `POST /api/remote-mobile/update-options` 保存 `proxyHost` 时检测该地址当前是否分配在本机网卡上，缺失时返回 `proxyHostWarning` 风险提示（不硬拦截）。
+- **前端与终端 Banner 精准提示（`src/client/components/NetworkCard.jsx`, `QrPairingCard.jsx`, `MainSection.jsx`, `src/client/api.js`, `src/client/i18n.js`, `src/index.ts`）**：
+  - 启动重试窗口期展示蓝色「⏳ 安全接入代理正在启动...」，避免误闪失败红框；
+  - 失败横幅与启动 Banner 按 `errorCode` 精准区分 `EADDRNOTAVAIL`（动态虚拟网卡未就绪 + 后台自动恢复 + 建议改回 `0.0.0.0`）与 `EADDRINUSE`（端口占用），并提供 **「🔄 立即重试」** 按钮；
+  - 补充 `test/gateway.test.js` 与 `test/routes-contract.test.js` 回归测试。
+
+---
+
 ## [1.12.1] - 2026-12-14
 
 ### Fixed (修复目录选择器在已解析为 `browse` 时的误报及非 `web` profile 写错配置路径，fixes #16)

@@ -5,6 +5,7 @@ import {
   updateBypassConfig,
   updateAdvancedSecurityOptions,
   updateProxyConfig,
+  retryGatewayApi,
   updatePreferredLanInterface,
   updateSecret,
   clearSecretApi,
@@ -99,6 +100,7 @@ export function TailscaleMobileSection(props) {
   // 目录选择器受限提醒横幅的本会话关闭状态与写入加载态
   const [dirPickerBannerDismissed, setDirPickerBannerDismissed] = useState(false);
   const [isPatchingDirPicker, setIsPatchingDirPicker] = useState(false);
+  const [isRetryingGateway, setIsRetryingGateway] = useState(false);
   // 用户是否手动切换过扫码页签：手动选择后，状态轮询不再自动跳回 Tailscale
   const qrTabTouchedRef = useRef(false);
   const toastTimerRef = useRef(null);
@@ -593,7 +595,11 @@ export function TailscaleMobileSection(props) {
               : prev.proxy,
           }));
           refreshStatusOnly();
-          showToast(t('proxySavedToast', currentLang), 'success', 5000);
+          if (data.proxyHostWarning) {
+            showToast(data.proxyHostWarning, 'warning', 7000);
+          } else {
+            showToast(t('proxySavedToast', currentLang), 'success', 5000);
+          }
         } else {
           showToast((currentLang === 'en' ? 'Save failed: ' : '保存失败：') + (data.reason || ''), 'danger', 3500);
         }
@@ -603,6 +609,38 @@ export function TailscaleMobileSection(props) {
         showToast((currentLang === 'en' ? 'Save failed: ' : '保存失败：') + (err?.message || err), 'danger', 3500);
       });
   };
+
+  const retryGateway = useCallback(() => {
+    if (isRetryingGateway) return;
+    setIsRetryingGateway(true);
+    retryGatewayApi()
+      .then((data) => {
+        setIsRetryingGateway(false);
+        refreshStatusOnly();
+        if (data && data.success) {
+          showToast(
+            currentLang === 'en' ? 'Secure proxy is now running!' : '安全接入代理已恢复运行！',
+            'success',
+            3000
+          );
+        } else {
+          showToast(
+            (currentLang === 'en' ? 'Retry failed: ' : '重试失败：') + (data?.reason || ''),
+            'danger',
+            4500
+          );
+        }
+      })
+      .catch((err) => {
+        setIsRetryingGateway(false);
+        refreshStatusOnly();
+        showToast(
+          (currentLang === 'en' ? 'Retry failed: ' : '重试失败：') + (err?.message || err),
+          'danger',
+          4500
+        );
+      });
+  }, [isRetryingGateway, refreshStatusOnly, showToast, currentLang]);
 
   const saveProxyConfig = () => {
     const port = parseInt(proxyPortInput, 10);
@@ -1306,6 +1344,8 @@ export function TailscaleMobileSection(props) {
           toggleTailscale={toggleTailscale}
           toggleLan={toggleLan}
           changeLanInterface={changeLanInterface}
+          retryGateway={retryGateway}
+          isRetryingGateway={isRetryingGateway}
           copyText={copyText}
           lang={currentLang}
         />
@@ -1339,6 +1379,8 @@ export function TailscaleMobileSection(props) {
           changeLanInterface={changeLanInterface}
           generateQrSvg={generateQrSvg}
           refreshStatusAndCode={refreshStatusAndCode}
+          retryGateway={retryGateway}
+          isRetryingGateway={isRetryingGateway}
           copyDirectLink={copyDirectLink}
           lang={currentLang}
         />

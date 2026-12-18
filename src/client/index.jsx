@@ -52,6 +52,8 @@ export function apply(ctx) {
                 window.dispatchEvent(new CustomEvent("dsh-device-updated", { detail: data }));
               } else if (data.type === "ip-security-updated") {
                 window.dispatchEvent(new CustomEvent("dsh-device-updated", { detail: data }));
+              } else if (data.type === "gateway-status-updated") {
+                window.dispatchEvent(new CustomEvent("dsh-device-updated", { detail: data }));
               }
             } catch (e) {}
           };

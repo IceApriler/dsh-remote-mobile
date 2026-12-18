@@ -11,6 +11,7 @@
 
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import { isIP, type Socket } from 'node:net'
+import { networkInterfaces } from 'node:os'
 import type { SessionStore } from '../auth/token.js'
 import { getClientIp } from '../auth/tailscale.js'
 import { isRequestAuthorizedByGate } from '../bridge/compat.js'
@@ -35,6 +36,42 @@ export interface GatewayServerOptions {
   autoIncrementPort?: boolean
   /** WebSocket 升级握手超时（毫秒），默认 10000ms */
   upgradeTimeoutMs?: number
+  /**
+   * 遇到 EADDRNOTAVAIL（如 Tailscale/虚拟网卡休眠唤醒尚未回填地址）时的指数退避重试间隔序列（毫秒）。
+   * 默认 [250, 500, 1000, 2000, 4000, 4000, 4000]（累计约 15.75 秒）；传入 [] 可禁用启动期重试。
+   */
+  addrRetryDelaysMs?: number[]
+}
+
+/** 启动期遇到 EADDRNOTAVAIL 时的默认退避重试序列（累计 ~15.75s，覆盖休眠唤醒后虚拟网卡回填窗口） */
+export const DEFAULT_ADDR_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000, 4000, 4000]
+
+/**
+ * 判断指定的监听地址当前是否已在本机网卡上可用（通配地址与回环地址恒为可用）
+ */
+export function isLocalBindHostAvailable(host: string): boolean {
+  const bare = String(host || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+  if (!bare || bare === '0.0.0.0' || bare === '::' || bare === 'localhost' || bare === '::1') {
+    return true
+  }
+  if (/^127\.\d+\.\d+\.\d+$/.test(bare)) {
+    return true
+  }
+  try {
+    const ifaces = networkInterfaces()
+    for (const list of Object.values(ifaces)) {
+      if (!list) continue
+      for (const info of list) {
+        const addr = String(info.address || '').toLowerCase().replace(/^::ffff:/, '')
+        if (addr === bare) return true
+      }
+    }
+  } catch {}
+  return false
 }
 
 export type GatewayServerStatus = 'stopped' | 'starting' | 'running' | 'error'
@@ -52,9 +89,15 @@ export class GatewayServer {
   private coreTargetAuthority: string
   private autoIncrementPort: boolean
   private upgradeTimeoutMs: number
+  private addrRetryDelaysMs: number[]
   private status: GatewayServerStatus = 'stopped'
   private lastError: string | null = null
+  private lastErrorCode: string | null = null
   private logger?: any
+  private startAborted = false
+  private retrySleepTimer: ReturnType<typeof setTimeout> | null = null
+  private retrySleepCancel: (() => void) | null = null
+  private startPromise: Promise<{ port: number; host: string }> | null = null
 
   constructor(
     options: GatewayServerOptions,
@@ -73,6 +116,9 @@ export class GatewayServer {
         : `${this.coreHost}:${this.corePort}`
     this.autoIncrementPort = options.autoIncrementPort ?? true
     this.upgradeTimeoutMs = options.upgradeTimeoutMs ?? 10000
+    this.addrRetryDelaysMs = Array.isArray(options.addrRetryDelaysMs)
+      ? options.addrRetryDelaysMs.filter((ms) => typeof ms === 'number' && ms >= 0)
+      : [...DEFAULT_ADDR_RETRY_DELAYS_MS]
     this.store = store
     this.gateMiddleware = gateMiddleware
     this.logger = logger
@@ -86,6 +132,11 @@ export class GatewayServer {
   /** 获取网关最近发生的异常信息 */
   public getLastError(): string | null {
     return this.lastError
+  }
+
+  /** 获取网关最近发生的系统错误码（如 EADDRINUSE / EADDRNOTAVAIL） */
+  public getLastErrorCode(): string | null {
+    return this.lastErrorCode
   }
 
   /** 获取安全接入代理实际生效绑定的端口 */
@@ -157,15 +208,52 @@ export class GatewayServer {
   }
 
   /**
-   * 启动安全接入代理服务（带端口冲突自愈探测与状态机落定）
+   * 可取消的异步等待（close() 调用时立即唤醒并中止启动重试）
    */
-  public async start(): Promise<{ port: number; host: string }> {
+  private sleepWithCancel(ms: number): Promise<boolean> {
+    if (this.startAborted) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      const done = (completed: boolean) => {
+        if (this.retrySleepTimer) {
+          clearTimeout(this.retrySleepTimer)
+          this.retrySleepTimer = null
+        }
+        this.retrySleepCancel = null
+        resolve(completed)
+      }
+      this.retrySleepCancel = () => done(false)
+      this.retrySleepTimer = setTimeout(() => done(true), ms)
+    })
+  }
+
+  /**
+   * 启动安全接入代理服务（带端口冲突自愈探测、EADDRNOTAVAIL 瞬态指数退避重试与状态机落定）
+   * @param options.retryOnAddrNotAvail - 遇到 EADDRNOTAVAIL 时是否执行退避重试（默认 true；手动重试/后台探测可传 false 快速返回）
+   */
+  public async start(options: { retryOnAddrNotAvail?: boolean } = {}): Promise<{ port: number; host: string }> {
     if (this.server && this.status === 'running') {
       return { port: this.boundPort, host: this.host }
     }
+    if (this.startPromise) {
+      return this.startPromise
+    }
 
+    this.startAborted = false
+    const run = this.startInternal(options.retryOnAddrNotAvail !== false)
+    this.startPromise = run
+    try {
+      return await run
+    } finally {
+      if (this.startPromise === run) {
+        this.startPromise = null
+      }
+    }
+  }
+
+  private async startInternal(retryOnAddrNotAvail: boolean): Promise<{ port: number; host: string }> {
     this.status = 'starting'
     this.lastError = null
+    this.lastErrorCode = null
 
     const server = http.createServer((req, res) => {
       this.handleHttpRequest(req, res)
@@ -184,35 +272,87 @@ export class GatewayServer {
 
     this.server = server
 
-    const maxTries = this.autoIncrementPort ? 10 : 1
+    const maxPortTries = this.autoIncrementPort ? 10 : 1
     let currentPort = this.configuredPort
+    let portAttempt = 0
+    let addrRetryIndex = 0
 
-    for (let attempt = 0; attempt < maxTries; attempt++) {
+    while (portAttempt < maxPortTries) {
+      if (this.startAborted) {
+        this.status = 'stopped'
+        this.server = null
+        const abortErr: any = new Error('[dsh-remote-mobile] 安全接入代理启动已取消')
+        abortErr.code = 'ECANCELED'
+        throw abortErr
+      }
+
       try {
         await new Promise<void>((resolve, reject) => {
-          server.once('error', (err: any) => {
+          const onError = (err: any) => {
+            server.off('listening', onListening)
             reject(err)
-          })
-          server.listen(currentPort, this.host, () => {
+          }
+          const onListening = () => {
+            server.off('error', onError)
             resolve()
-          })
+          }
+          server.once('error', onError)
+          server.once('listening', onListening)
+          server.listen(currentPort, this.host)
         })
+
+        if (this.startAborted) {
+          try { server.close() } catch {}
+          this.status = 'stopped'
+          this.server = null
+          const abortErr: any = new Error('[dsh-remote-mobile] 安全接入代理启动已取消')
+          abortErr.code = 'ECANCELED'
+          throw abortErr
+        }
 
         const addr = server.address()
         this.boundPort = addr && typeof addr === 'object' ? addr.port : currentPort
         this.status = 'running'
+        this.lastError = null
+        this.lastErrorCode = null
         this.logger?.info?.(
           `[dsh-remote-mobile] 安全接入代理已就绪: http://${this.host}:${this.boundPort} -> ${this.coreHost}:${this.corePort}`
         )
         return { port: this.boundPort, host: this.host }
       } catch (err: any) {
-        if (err.code === 'EADDRINUSE' && attempt < maxTries - 1 && currentPort > 0) {
+        if (err?.code === 'EADDRINUSE' && portAttempt < maxPortTries - 1 && currentPort > 0) {
           this.logger?.warn?.(`[dsh-remote-mobile] 端口 ${currentPort} 已被占用，尝试自增探测端口 ${currentPort + 1}...`)
           currentPort++
+          portAttempt++
           continue
         }
+
+        // EADDRNOTAVAIL 属于虚拟网卡（如 Tailscale 休眠唤醒）暂未回填地址的瞬态错误：
+        // 保持 status='starting'、不换端口，按指数退避序列等待地址就绪后重试。
+        if (
+          retryOnAddrNotAvail &&
+          err?.code === 'EADDRNOTAVAIL' &&
+          addrRetryIndex < this.addrRetryDelaysMs.length
+        ) {
+          const delayMs = this.addrRetryDelaysMs[addrRetryIndex]
+          addrRetryIndex++
+          this.logger?.warn?.(
+            `[dsh-remote-mobile] 监听地址 ${this.host}:${currentPort} 暂不可用 (EADDRNOTAVAIL)，${delayMs}ms 后进行第 ${addrRetryIndex}/${this.addrRetryDelaysMs.length} 次重试...`
+          )
+          const completed = await this.sleepWithCancel(delayMs)
+          if (!completed) {
+            this.status = 'stopped'
+            this.server = null
+            const abortErr: any = new Error('[dsh-remote-mobile] 安全接入代理启动已取消')
+            abortErr.code = 'ECANCELED'
+            throw abortErr
+          }
+          continue
+        }
+
         this.status = 'error'
         this.lastError = err?.message || String(err)
+        this.lastErrorCode = typeof err?.code === 'string' ? err.code : null
         this.server = null
         throw err
       }
@@ -220,13 +360,20 @@ export class GatewayServer {
 
     this.status = 'error'
     this.lastError = `尝试端口均被占用 (${this.configuredPort} ~ ${currentPort})`
-    throw new Error(`[dsh-remote-mobile] 启动安全接入代理失败：${this.lastError}`)
+    this.lastErrorCode = 'EADDRINUSE'
+    const exhaustedErr: any = new Error(`[dsh-remote-mobile] 启动安全接入代理失败：${this.lastError}`)
+    exhaustedErr.code = 'EADDRINUSE'
+    throw exhaustedErr
   }
 
   /**
-   * 优雅关闭安全接入代理，立即释放端口与所有客户端 Socket
+   * 优雅关闭安全接入代理，立即释放端口与所有客户端 Socket（并中止进行中的启动重试）
    */
   public async close(): Promise<void> {
+    this.startAborted = true
+    if (this.retrySleepCancel) {
+      this.retrySleepCancel()
+    }
     if (!this.server) {
       this.status = 'stopped'
       return

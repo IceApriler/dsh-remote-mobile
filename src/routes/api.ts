@@ -13,6 +13,7 @@ import {
   disableDirectoryPickerBrowse,
 } from '../bridge/directory-picker.js'
 import { resolveRedirectPath } from '../auth/prefix.js'
+import { isLocalBindHostAvailable } from '../gateway/server.js'
 
 function jsonResponse(res: ServerResponse, status: number, data: any) {
   res.writeHead(status, {
@@ -63,6 +64,8 @@ export interface WebRoute {
 export interface CreateRoutesOptions {
   /** 测试环境注入的自定义 cordis.patch.yml 路径（避免污染宿主配置） */
   patchFilePath?: string
+  /** 手动触发安全接入代理重新启动/绑定的回调（用于 EADDRNOTAVAIL / EADDRINUSE 恢复） */
+  retryGateway?: () => Promise<{ ok: boolean; error?: string; errorCode?: string | null }>
 }
 
 export function createRoutes(
@@ -348,6 +351,11 @@ export function createRoutes(
         const preferredLanInterface = opts.preferredLanInterface || ''
         const lanIp = getLocalLanIp(preferredLanInterface)
         const networkIps = getAllNetworkIps(preferredLanInterface)
+        // 若用户显式修改了 proxyHost 且该地址当前不在本机任何网卡上，给出明确提示（不硬拦截，避免误伤稍后才启动的网卡）
+        const proxyHostWarning =
+          updates.proxyHost !== undefined && !isLocalBindHostAvailable(updates.proxyHost)
+            ? `监听地址 ${updates.proxyHost} 当前未分配到本机网卡（可能是 Tailscale 或虚拟网卡未就绪）；绑定动态网卡地址在休眠/重启时可能触发 EADDRNOTAVAIL，建议使用 0.0.0.0。`
+            : ''
         jsonResponse(res, 200, {
           success: true,
           allowTailscale: opts.allowTailscale,
@@ -365,6 +373,7 @@ export function createRoutes(
           activeMode: store.getActiveMode(),
           activePort: store.getActivePort(),
           restartRequired,
+          ...(proxyHostWarning ? { proxyHostWarning } : {}),
         })
       },
     },
@@ -512,12 +521,16 @@ export function createRoutes(
         const onSecurityAlert = (data: any) => {
           res.write(`data: ${JSON.stringify({ type: 'ip-security-alert', ...data })}\n\n`)
         }
+        const onGatewayStatusUpdated = (gateway: any) => {
+          res.write(`data: ${JSON.stringify({ type: 'gateway-status-updated', gateway })}\n\n`)
+        }
 
         store.on('device-connected', onConnected)
         store.on('device-online', onOnline)
         store.on('device-revoked', onRevoked)
         store.on('ip-security-updated', onSecurityUpdated)
         store.on('ip-security-alert', onSecurityAlert)
+        store.on('gateway-status-updated', onGatewayStatusUpdated)
 
         // 心跳定时器 (每 25 秒维持连接)
         const keepAlive = setInterval(() => {
@@ -537,6 +550,7 @@ export function createRoutes(
           store.off('device-revoked', onRevoked)
           store.off('ip-security-updated', onSecurityUpdated)
           store.off('ip-security-alert', onSecurityAlert)
+          store.off('gateway-status-updated', onGatewayStatusUpdated)
         }
 
         req.on('close', cleanup)
@@ -625,7 +639,52 @@ export function createRoutes(
       },
     },
 
-    // 11. 移动端网页目录选择器（browse 模式）一键开启与还原（严格幂等去重写入 cordis.patch.yml）
+    // 11. 手动触发安全接入代理重试启动（供 EADDRNOTAVAIL / EADDRINUSE 场景无需重启 DSH 即可恢复）
+    {
+      kind: 'exact',
+      method: 'POST',
+      path: '/api/remote-mobile/retry-gateway',
+      handler: async (req: IncomingMessage, res: ServerResponse) => {
+        if (req.method && req.method !== 'POST') {
+          return jsonResponse(res, 405, { success: false, reason: 'Method Not Allowed' })
+        }
+        if (typeof routeOptions?.retryGateway !== 'function') {
+          return jsonResponse(res, 200, {
+            success: false,
+            reason: '当前运行模式无需或不支持手动重试安全接入代理',
+            proxy: {
+              ...store.getGatewayStatus(),
+              activePort: store.getActivePort(),
+            },
+          })
+        }
+        try {
+          const result = await routeOptions.retryGateway()
+          const opts = store.getOptions()
+          jsonResponse(res, 200, {
+            success: result.ok,
+            reason: result.error,
+            errorCode: result.errorCode ?? null,
+            proxy: {
+              ...store.getGatewayStatus(),
+              activePort: store.getActivePort(),
+              configuredMode: opts.mode,
+              proxyPort: opts.proxyPort || 3081,
+              proxyHost: opts.proxyHost || '0.0.0.0',
+              trustedHosts: opts.trustedHosts,
+            },
+          })
+        } catch (err: any) {
+          jsonResponse(res, 500, {
+            success: false,
+            reason: err?.message || String(err),
+            errorCode: typeof err?.code === 'string' ? err.code : null,
+          })
+        }
+      },
+    },
+
+    // 12. 移动端网页目录选择器（browse 模式）一键开启与还原（严格幂等去重写入 cordis.patch.yml）
     {
       kind: 'exact',
       method: 'POST',

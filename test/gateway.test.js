@@ -6,7 +6,9 @@ import { SessionStore, AUTH_COOKIE_NAME } from '../lib/auth/token.js'
 import { StyleSnippetStore } from '../lib/styles/style-snippets.js'
 import { createGlobalAuthGate } from '../lib/auth/gate.js'
 import { detectServerMode, isLoopbackHost } from '../lib/gateway/detector.js'
-import { GatewayServer } from '../lib/gateway/server.js'
+import { GatewayServer, isLocalBindHostAvailable } from '../lib/gateway/server.js'
+import { createRoutes } from '../lib/routes/api.js'
+import { EventEmitter } from 'node:events'
 import { injectTrustedHosts } from '../lib/bridge/compat.js'
 
 test('DSH 独立安全网关与模式探测测试 (gateway)', async (t) => {
@@ -319,5 +321,125 @@ test('DSH 独立安全网关与模式探测测试 (gateway)', async (t) => {
       await gateway.close()
       await new Promise((resolve) => mockCoreServer.close(resolve))
     }
+  })
+
+  await t.test('Issue #17：EADDRNOTAVAIL 触发指数退避重试、记录错误码，且支持 close() 立即中止', async () => {
+    const store = new SessionStore({ devicesFile: `/tmp/dsh-gw-eaddrnotavail-${Date.now()}.json` })
+    const gateMiddleware = createGlobalAuthGate(store)
+    const warnings = []
+    const logger = {
+      info: () => {},
+      warn: (msg) => warnings.push(String(msg)),
+      error: () => {},
+    }
+
+    // 1. 绑定一个本机不存在的 TEST-NET-2 地址，验证按序列退避重试、不换端口，最终落入 error 且 errorCode === EADDRNOTAVAIL
+    const gateway = new GatewayServer(
+      {
+        port: 0,
+        host: '198.51.100.99',
+        corePort: 3080,
+        addrRetryDelaysMs: [15, 25],
+      },
+      store,
+      gateMiddleware,
+      logger
+    )
+
+    await assert.rejects(
+      () => gateway.start(),
+      (err) => err && err.code === 'EADDRNOTAVAIL'
+    )
+    assert.equal(gateway.getStatus(), 'error')
+    assert.equal(gateway.getLastErrorCode(), 'EADDRNOTAVAIL')
+    assert.equal(warnings.filter((w) => w.includes('EADDRNOTAVAIL')).length, 2)
+
+    // 1.5 手动快速重试（retryOnAddrNotAvail: false）不等待退避序列，立即失败
+    const fastStartAt = Date.now()
+    await assert.rejects(
+      () => gateway.start({ retryOnAddrNotAvail: false }),
+      (err) => err && err.code === 'EADDRNOTAVAIL'
+    )
+    assert.ok(Date.now() - fastStartAt < 500)
+
+    // 2. 退避等待期间调用 close()，立即中止启动且不悬挂定时器
+    const gateway2 = new GatewayServer(
+      {
+        port: 0,
+        host: '198.51.100.99',
+        corePort: 3080,
+        addrRetryDelaysMs: [5000, 5000],
+      },
+      store,
+      gateMiddleware,
+      logger
+    )
+    const startTask = gateway2.start()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(gateway2.getStatus(), 'starting')
+    await gateway2.close()
+    await assert.rejects(
+      () => startTask,
+      (err) => err && err.code === 'ECANCELED'
+    )
+    assert.equal(gateway2.getStatus(), 'stopped')
+
+    // 3. isLocalBindHostAvailable 判定
+    assert.equal(isLocalBindHostAvailable('0.0.0.0'), true)
+    assert.equal(isLocalBindHostAvailable('127.0.0.1'), true)
+    assert.equal(isLocalBindHostAvailable('localhost'), true)
+    assert.equal(isLocalBindHostAvailable('198.51.100.99'), false)
+  })
+
+  await t.test('Issue #17：POST /api/remote-mobile/retry-gateway 与 update-options 的 proxyHostWarning', async () => {
+    const store = new SessionStore({ devicesFile: `/tmp/dsh-gw-retry-route-${Date.now()}.json` })
+    let retryCalled = 0
+    const routes = createRoutes(store, undefined, {
+      retryGateway: async () => {
+        retryCalled += 1
+        store.setActiveGatewayInfo('proxy', 3081, 3080, true, null, null, false)
+        return { ok: true, errorCode: null }
+      },
+    })
+
+    const invokePost = async (path, body = {}) => {
+      const route = routes.find((r) => r.path === path)
+      assert.ok(route)
+      const req = new EventEmitter()
+      req.method = 'POST'
+      req.headers = {}
+      let status = 200
+      let raw = ''
+      const res = {
+        writeHead(code) { status = code },
+        end(chunk) { if (chunk) raw += chunk },
+      }
+      process.nextTick(() => {
+        req.emit('data', Buffer.from(JSON.stringify(body)))
+        req.emit('end')
+      })
+      await route.handler(req, res)
+      return { status, json: JSON.parse(raw) }
+    }
+
+    // 1. 手动重试路由成功恢复代理并更新状态
+    store.setActiveGatewayInfo('proxy', 3081, 3080, false, 'listen EADDRNOTAVAIL', 'EADDRNOTAVAIL', true)
+    const retryRes = await invokePost('/api/remote-mobile/retry-gateway')
+    assert.equal(retryRes.status, 200)
+    assert.equal(retryRes.json.success, true)
+    assert.equal(retryCalled, 1)
+    assert.equal(retryRes.json.proxy.running, true)
+    assert.equal(retryRes.json.proxy.errorCode, null)
+
+    // 2. 保存非本机 proxyHost 时返回 proxyHostWarning（不阻断保存）
+    const warnRes = await invokePost('/api/remote-mobile/update-options', { proxyHost: '198.51.100.99' })
+    assert.equal(warnRes.status, 200)
+    assert.equal(warnRes.json.success, true)
+    assert.ok(String(warnRes.json.proxyHostWarning || '').includes('198.51.100.99'))
+
+    // 3. 保存 0.0.0.0 时无警告
+    const okRes = await invokePost('/api/remote-mobile/update-options', { proxyHost: '0.0.0.0' })
+    assert.equal(okRes.status, 200)
+    assert.equal(okRes.json.proxyHostWarning, undefined)
   })
 })
