@@ -1166,6 +1166,24 @@ function extractCompatToken(request: any, store: SessionStore): string | null {
 }
 
 /**
+ * 检测请求 Cookie 头中是否包含精确的 DSH Desktop 会话键 `dsh-desktop-session`。
+ * 仅用于决定是否将本机回环请求的认领权让出给 DSH 官方 authentication-desktop 提供者，
+ * 绝不作为认证放行依据（凭据合法性完全由官方提供者核验）。
+ */
+function hasDesktopSessionCookie(headers: any): boolean {
+  const cookieHeader = readCompatHeader(headers, 'cookie')
+  if (!cookieHeader) return false
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=')
+    if (eqIdx <= 0) continue
+    if (part.slice(0, eqIdx).trim() === 'dsh-desktop-session') {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * 新版 DSH (0.2.3-alpha.4+) connection.authentication 提供者请求判定：
  * 1. 优先校验由本插件入口门禁（HTTP request / WS upgrade）写入的进程内放行凭证头
  *    x-dsh-rm-admitted（Fetch Request 会保留该头，解决 readRoot 丢失 socket 的问题）；
@@ -1336,7 +1354,15 @@ export function takeOverConnectionAuth(
           if (isLanIp(realIp)) return getOrCreateBypassPeer('LAN')
         }
 
-        // 3. 本机回环直连：使用本机 Peer
+        // 3. 本机回环直连：若请求携带 DSH Desktop 会话 Cookie（dsh-desktop-session），
+        //    跳过本插件认领并交由 DSH 官方 authentication-desktop 核验，避免网关先注册时
+        //    抢占 Peer 导致依赖二次 Cookie 校验的生态插件（如 dsh-mcp-connector）返回 403。
+        //    该判断仅决定由谁验证，不作为放行依据：无效凭据会由官方提供者拒绝返回 401。
+        if (hasDesktopSessionCookie(request.headers)) {
+          return undefined
+        }
+
+        // 4. 普通本机回环直连：使用本机 Peer
         return loopbackPeer?.signal?.aborted ? undefined : loopbackPeer
       },
     })

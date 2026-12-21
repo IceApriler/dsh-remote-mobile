@@ -521,4 +521,108 @@ test('DSH 0.2.3-alpha.4+ 新版 connection.authentication 适配测试', async (
     assert.ok(!tapped.includes('id="dsh-draggable-nav"'))
     assert.ok(!tapped.includes('id="dsh-mobile-dismiss"'))
   })
+
+  await t.test('Issue #18：本机请求携带 dsh-desktop-session 时让出认领权给 Desktop 提供者，两种注册顺序行为一致', () => {
+    const desktopSecret = 'valid-desktop-secret-token'
+
+    const runScenario = (registerGatewayFirst) => {
+      const store = createStore({ allowLan: true })
+      const conn = createV2Connection()
+      const fakeServer = {}
+      const admissionSecret = generateAdmissionSecret()
+      setAdmissionSecret(fakeServer, admissionSecret)
+
+      const desktopPeer = conn.createPeer({ principal: { kind: 'owner' } })
+      const registerDesktop = () => {
+        conn.authentication.register({
+          authenticate: (req) => {
+            const rawCookie = req.headers instanceof Headers ? req.headers.get('cookie') : req.headers?.cookie
+            if (typeof rawCookie !== 'string') return undefined
+            const matched = rawCookie
+              .split(';')
+              .map((p) => p.trim())
+              .filter((p) => p.startsWith('dsh-desktop-session='))
+            if (matched.length === 1 && matched[0] === `dsh-desktop-session=${desktopSecret}`) {
+              return desktopPeer
+            }
+            return undefined
+          },
+        })
+      }
+
+      if (registerGatewayFirst) {
+        takeOverConnectionAuth(conn, store, { server: fakeServer })
+        registerDesktop()
+      } else {
+        registerDesktop()
+        takeOverConnectionAuth(conn, store, { server: fakeServer })
+      }
+
+      // 1. 有效 Desktop 会话：原始请求（带内部放行头）与二次仅 Cookie 校验均选中同一个 desktopPeer
+      const validReq = {
+        headers: {
+          [ADMISSION_HEADER_NAME]: admissionSecret,
+          'x-dsh-real-ip': '127.0.0.1',
+          cookie: `dsh-desktop-session=${desktopSecret}`,
+        },
+      }
+      const validCookieOnlyReq = {
+        headers: { cookie: `dsh-desktop-session=${desktopSecret}` },
+      }
+      const firstAdmit = conn.authentication.authenticate(validReq)
+      const secondAdmit = conn.authentication.authenticate(validCookieOnlyReq)
+      assert.equal(firstAdmit.peer, desktopPeer)
+      assert.equal(secondAdmit.peer, desktopPeer)
+      assert.equal(firstAdmit.peer, secondAdmit.peer)
+
+      // 2. 无效 Desktop 会话：即使带本机放行头，网关也让出认领，由 Desktop 拒绝返回 401
+      const invalidReq = {
+        headers: {
+          [ADMISSION_HEADER_NAME]: admissionSecret,
+          'x-dsh-real-ip': '127.0.0.1',
+          cookie: 'dsh-desktop-session=forged-or-invalid',
+        },
+      }
+      assert.equal(conn.authentication.authenticate(invalidReq).rejection, 401)
+
+      // 3. 普通本机浏览器请求（不带 dsh-desktop-session，或仅有相似子串 Cookie 名）→ 正常由网关本机 Peer 放行
+      const plainLoopback = conn.authentication.authenticate({
+        headers: {
+          [ADMISSION_HEADER_NAME]: admissionSecret,
+          'x-dsh-real-ip': '127.0.0.1',
+          cookie: 'my-dsh-desktop-session=1',
+        },
+      })
+      assert.ok(plainLoopback.peer)
+      assert.notEqual(plainLoopback.peer, desktopPeer)
+
+      // 4. 远程已配对设备与外部免密设备不受影响
+      const { code } = store.generateShortCode()
+      const paired = store.verify(code, 'iPhone', '192.168.1.66')
+      const remotePaired = conn.authentication.authenticate({
+        headers: {
+          [ADMISSION_HEADER_NAME]: admissionSecret,
+          'x-dsh-real-ip': '192.168.1.66',
+          cookie: `dsh_mobile_token=${paired.token}; dsh-desktop-session=ignored`,
+        },
+      })
+      assert.ok(remotePaired.peer)
+      assert.notEqual(remotePaired.peer, desktopPeer)
+
+      const lanBypass = conn.authentication.authenticate({
+        headers: {
+          [ADMISSION_HEADER_NAME]: admissionSecret,
+          'x-dsh-real-ip': '192.168.1.88',
+          cookie: 'dsh-desktop-session=ignored',
+        },
+      })
+      assert.ok(lanBypass.peer)
+      assert.notEqual(lanBypass.peer, desktopPeer)
+
+      conn.__dsh_rm_auth_dispose__()
+    }
+
+    runScenario(true)
+    runScenario(false)
+  })
 })
