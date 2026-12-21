@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.3] - 2026-12-21
+
+### Fixed (修复 Desktop 认证抢占 403、写接口 GET-CSRF 风险与 SSE 代理断连泄漏)
+
+- **DSH Desktop 本机会话优先交由官方认证提供者核验（`src/bridge/compat.ts`, `test/v2-auth-provider.test.js`，fixes #18）**：
+  - 在新版 `AuthenticationProvider` 走到本机回环兜底前，新增 `hasDesktopSessionCookie()` 精确检测 `dsh-desktop-session` Cookie 键名；命中时跳过本插件认领（返回 `undefined`），交由 DSH 官方 `authentication-desktop` 核验凭据；
+  - 彻底解决本插件先于 Desktop 注册时，两次认证返回不同 Peer 导致 `dsh-mcp-connector` 等依赖二次 Cookie 校验的生态插件返回 403 的问题；同时保留远程配对设备、免密直连与普通本机浏览器行为不变，且不把 Cookie 存在当作放行依据（无效凭据由官方拒绝返回 401）。
+- **为插件路由统一增加 HTTP Method 守卫，阻断本机 GET-CSRF（`src/routes/register.ts`, `test/routes-contract.test.js`）**：
+  - 适配 DSH 0.2.1+ `WebServer` 不按 `route.method` 分派的行为：对声明了 `method` 的路由自动包裹方法校验，非预期方法（如以 `GET` 访问 `clear-secret` / `revoke-all` / `clear-ip-stats` / `styles/reset` 等写接口）一律返回 `405 Method Not Allowed`。
+- **修复 3081 代理转发 SSE 时客户端断开未销毁上游连接的问题（`src/gateway/server.ts`, `test/gateway.test.js`）**：
+  - 在 `GatewayServer.proxyHttpRequest` 中补充 `res.on('close')` 监听，客户端关闭/刷新 SSE 或流式长连接时立即同步 `proxyReq.destroy()`，消除上游 socket 与监听器泄漏。
+
+---
+
 ## [1.12.2] - 2026-12-18
 
 ### Fixed (修复 `proxyHost` 绑定 Tailscale/动态虚拟网卡时概率性 `EADDRNOTAVAIL` 无重试无恢复的问题，fixes #17)

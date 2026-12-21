@@ -442,4 +442,58 @@ test('DSH 独立安全网关与模式探测测试 (gateway)', async (t) => {
     assert.equal(okRes.status, 200)
     assert.equal(okRes.json.proxyHostWarning, undefined)
   })
+
+  await t.test('SSE 代理连接在客户端断开时立即同步销毁上游连接，避免泄漏', async () => {
+    let upstreamClosedResolve = null
+    const upstreamClosed = new Promise((resolve) => { upstreamClosedResolve = resolve })
+    let upstreamOpenedResolve = null
+    const upstreamOpened = new Promise((resolve) => { upstreamOpenedResolve = resolve })
+
+    const mockCore = http.createServer((req, res) => {
+      if (req.url === '/api/remote-mobile/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        })
+        res.write(': connected\n\n')
+        res.on('close', () => upstreamClosedResolve?.(true))
+        upstreamOpenedResolve?.(true)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise((resolve) => mockCore.listen(0, '127.0.0.1', resolve))
+    const corePort = mockCore.address().port
+    const store = new SessionStore({ devicesFile: `/tmp/dsh-gw-sse-close-${Date.now()}.json` })
+    const gate = createGlobalAuthGate(store)
+    const gateway = new GatewayServer({ port: 0, host: '127.0.0.1', corePort }, store, gate)
+
+    try {
+      const { port: gwPort } = await gateway.start()
+      const clientReq = http.request({
+        hostname: '127.0.0.1',
+        port: gwPort,
+        path: '/api/remote-mobile/events',
+        method: 'GET',
+      })
+      clientReq.on('error', () => {})
+      clientReq.end()
+
+      await upstreamOpened
+      // 模拟手机浏览器刷新/切后台直接关闭 SSE 连接
+      clientReq.destroy()
+
+      const closedInTime = await Promise.race([
+        upstreamClosed,
+        new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+      ])
+      assert.equal(closedInTime, true)
+    } finally {
+      await gateway.close()
+      await new Promise((resolve) => mockCore.close(resolve))
+    }
+  })
 })

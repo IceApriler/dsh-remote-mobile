@@ -1,4 +1,34 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebRoute } from './api.js'
+
+/**
+ * 为声明了 `route.method` 的路由附加 HTTP Method 守卫。
+ *
+ * DSH 0.2.1+ 的 `WebServer.register()` 不按 `method` 分派（同路径任意方法都会进入 handler）；
+ * 若缺少方法校验，恶意网页可通过本机 `<img src="http://127.0.0.1:3080/api/remote-mobile/...">`
+ * 以 GET 绕过跨站写检查并触发无请求体的 POST 写接口（如 clear-secret / revoke-all）。
+ */
+function wrapMethodGuard(route: WebRoute): WebRoute['handler'] {
+  const expected = route.method?.toUpperCase()
+  if (!expected) return route.handler
+
+  const allowedMethods = expected === 'GET' ? ['GET', 'HEAD'] : [expected]
+  const allowHeader = allowedMethods.join(', ')
+
+  return (req: IncomingMessage, res: ServerResponse) => {
+    const actual = (req?.method || '').toUpperCase()
+    if (actual && !allowedMethods.includes(actual)) {
+      res.writeHead(405, {
+        Allow: allowHeader,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      })
+      res.end(JSON.stringify({ success: false, error: 'Method Not Allowed', allow: allowHeader }))
+      return
+    }
+    return route.handler(req, res)
+  }
+}
 
 /**
  * 将插件路由注册到 DSH WebServer。
@@ -20,6 +50,7 @@ export function registerWebRoutes(ctx: any, routes: WebRoute[]): void {
           ...route,
           kind: route.kind ?? 'exact',
           auth: route.auth ?? 'anonymous',
+          handler: wrapMethodGuard(route),
         })
         if (typeof dispose === 'function') {
           disposers.push(dispose)

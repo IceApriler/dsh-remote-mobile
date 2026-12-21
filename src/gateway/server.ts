@@ -640,9 +640,14 @@ export class GatewayServer {
       }
     })
 
-    // 客户端提前中断时同步销毁代理请求
+    // 客户端提前中断或关闭 SSE/流式长连接时同步销毁上游代理请求，避免上游 socket 与监听器泄漏
     req.on('aborted', () => {
       proxyReq.destroy()
+    })
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        proxyReq.destroy()
+      }
     })
 
     // 将客户端请求体 pipe 到底座

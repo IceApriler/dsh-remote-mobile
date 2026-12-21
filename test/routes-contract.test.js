@@ -115,4 +115,66 @@ test('DSH 路由契约与生命周期测试', async (t) => {
     cleanups.forEach((cleanup) => cleanup())
     assert.equal(webServer.exact.size, 0)
   })
+
+  await t.test('Method 守卫：声明为 POST 的写路由拒绝 GET 请求并返回 405（阻断本机 GET-CSRF）', () => {
+    const webServer = createFakeWebServer()
+    const ctx = createFakeCtx(webServer)
+    let revokeCalled = 0
+    let multiMethodCalls = []
+
+    registerWebRoutes(ctx, [
+      {
+        kind: 'exact',
+        method: 'POST',
+        path: '/api/remote-mobile/revoke-all',
+        handler(_req, res) {
+          revokeCalled += 1
+          res.writeHead(200)
+          res.end('ok')
+        },
+      },
+      {
+        kind: 'exact',
+        path: '/api/remote-mobile/styles',
+        handler(req, res) {
+          multiMethodCalls.push(req.method)
+          res.writeHead(200)
+          res.end('ok')
+        },
+      },
+    ])
+
+    const call = (path, method) => {
+      const route = webServer.exact.get(path)
+      let status = 0
+      let headers = {}
+      let body = ''
+      route.handler(
+        { method },
+        {
+          writeHead(code, hdrs = {}) { status = code; headers = hdrs },
+          end(chunk) { if (chunk) body += chunk },
+        }
+      )
+      return { status, headers, body }
+    }
+
+    // GET 访问 POST 路由 → 405，绝不执行 handler
+    const getRes = call('/api/remote-mobile/revoke-all', 'GET')
+    assert.equal(getRes.status, 405)
+    assert.equal(getRes.headers.Allow, 'POST')
+    assert.equal(revokeCalled, 0)
+
+    // POST 访问 POST 路由 → 200 放行
+    const postRes = call('/api/remote-mobile/revoke-all', 'POST')
+    assert.equal(postRes.status, 200)
+    assert.equal(revokeCalled, 1)
+
+    // 未声明 method 的双方法路由同时放行 GET 与 POST
+    assert.equal(call('/api/remote-mobile/styles', 'GET').status, 200)
+    assert.equal(call('/api/remote-mobile/styles', 'POST').status, 200)
+    assert.deepEqual(multiMethodCalls, ['GET', 'POST'])
+
+    ctx.dispose()
+  })
 })
