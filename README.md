@@ -717,7 +717,23 @@ npx -y dsh-remote-mobile@latest code                   # 直接用发布版
    - **提示**：如果你已在 **DSH 自身的 `connection.trustedHosts`**（或启动参数 `--trusted-host`）中配置了 Tailscale MagicDNS 或反代域名，DSH 会自动解析为 `browse`，**无需额外写入任何目录选择器补丁**；反之，仅填在**本插件设置**里的受信任域名白名单只影响 Host 围栏，不会改变 DSH 目录选择器的启动判定。
 3. **安全接入代理让远程请求看起来像本机**：本插件让 DSH 核心保持 `127.0.0.1:3080`，由 `0.0.0.0:3081` 安全接入代理对外服务。手机通过 Tailscale 访问 3081 时，核心收到的仍是回环请求，若未在 DSH 侧声明远程 `trustedHosts`，auto 会误判“操作者就坐在 PC 前”，于是把 native 窗口弹在 PC 上；手机端不会渲染这个系统窗口，只会等待。
 
-**修复（推荐一键开启，也支持手动配置）**：
+**修复（请按 DSH 版本选择对应方案）**：
+
+#### 适用 DSH `≥ 0.2.3-alpha.3`（推荐，无需且严禁写入旧补丁）
+
+> **⚠️ 重要兼容性警告**：DSH 自 `0.2.3-alpha.3` 起将 `ui-directory-picker-browse` / `native` 改为 web-app bundle 中常驻注册的 Component Factory（不再占用 `ui-workspace` 的目录流程 slot），改由 `directory-picker`（auto）的浏览器半部统一占用 slot。因此，**在新版 DSH 中切勿再写入下文“旧版 YAML 片段”禁用 `directory-picker`**，否则会导致 **创建/添加工作区入口直接消失**。
+
+让官方 `auto` 自动解析为 `browse`（网页内目录浏览器）的官方支持方式（任选其一）：
+
+1. **配置 DSH 自身的远程受信任主机（推荐）**：启动 DSH 时通过 `--trusted-host` 传入任一非回环主机（**支持局域网 IP、Tailscale IP、Tailscale MagicDNS 或反代域名**，如 `dsh web --no-open --trusted-host 192.168.1.10` 或 `--trusted-host my-pc.tailnet.ts.net`），或在 DSH 的 `connection.trustedHosts` 中声明该非回环主机并重启 DSH；
+2. **使用非回环绑定**：将本插件接入模式切换为 `direct` 并绑定具体非回环网卡 IP；
+3. **经 SSH 启动**，或运行在无可用显示器的 Linux 主机上。
+
+> **从旧版 DSH 升级上来的用户**：如果此前在 `cordis.patch.yml` 中写入过禁用 `directory-picker` 的旧补丁，升级到 DSH `≥ 0.2.3-alpha.3` 后可能会遇到“创建工作区入口消失”。此时打开设置页 **「远程与移动端」**，点击顶部红色告警横幅（或接入卡片底部）的 **「🧹 一键清理旧补丁」**（或手动从 `cordis.patch.yml` 删除该整段配置及注释），然后重启 DSH 即可恢复。
+>
+> **关于 Host-only 组合**：DSH 官方迁移指南提到的“保持 `directory-picker` 禁用、仅插入 `directory-picker-browse` 后端行”仅用于 Host-only 消费 `ctx.directoryPicker`，**不提供浏览器界面**，无法解决手机端添加工作区问题。
+
+#### 适用 DSH `< 0.2.3-alpha.3`（旧版兼容方案）
 
 - **方式一（Web 界面一键开启 / 还原，自动幂等去重）**：打开 DSH Web 界面 -> **「设置」->「远程与移动端」**，在顶部醒目提醒横幅（或「接入」页签底部的「移动端添加工作区（目录选择器模式）」区域）点击 **「⚡ 一键开启网页目录选择器」**。插件会自动在 `~/.dsh/profiles/web/cordis.patch.yml` 中安全写入配置并严格去重；后续如需切回电脑原生窗口，也可随时点击 **「🔄 恢复 PC 原生目录选择器」** 一键还原。
 - **方式二（手动编辑配置文件）**：固定使用应用内 `browse` 目录选择器。编辑 `~/.dsh/profiles/web/cordis.patch.yml`（Windows：`%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`），在末尾追加：
@@ -732,7 +748,7 @@ npx -y dsh-remote-mobile@latest code                   # 直接用发布版
       name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
 ```
 
-> **注意**：DSH 的 patch 层里 `name` 是校验已有插件名，不是重命名。不能只把 `directory-picker` 的 `name` 改成 browse，否则该 patch 会被跳过。必须先 `disabled: true`，再用无 id 的根层 `insert` 插入 browse 后端和浏览器端 UI。
+> **注意**：以上片段**仅适用于 DSH `< 0.2.3-alpha.3`**。DSH 的 patch 层里 `name` 是校验已有插件名，不是重命名。不能只把 `directory-picker` 的 `name` 改成 browse，否则该 patch 会被跳过。必须先 `disabled: true`，再用无 id 的根层 `insert` 插入 browse 后端和浏览器端 UI。
 
 保存后，启用了 HMR 的 DSH 通常会自动重载；否则完整重启 `dsh web`。手机端强制刷新页面后，点“选择文件夹”会出现应用内目录浏览器（面包屑、目录列表、新建子目录），手机和 PC 都会使用网页选择器。
 

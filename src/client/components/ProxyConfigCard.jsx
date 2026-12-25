@@ -25,7 +25,12 @@ export function ProxyConfigCard({
 }) {
   const isDirect = modeInput === 'direct';
   const dirPicker = (status && status.directoryPicker) || {};
-  const isBrowseEnabled = Boolean(dirPicker.patchEnabled || dirPicker.runtimeActive);
+  const hasDirPickerPatch = Boolean(dirPicker.patchEnabled || dirPicker.patchPartial);
+  const isLegacyUnsupported = Boolean(dirPicker.legacyPatchUnsupported);
+  const isLegacyConflict = Boolean(dirPicker.legacyPatchConflict);
+  // 新版下仅当配置文件中仍存在旧补丁时展示红色冲突；已清理但待重启时展示待重启状态，避免与重启提示矛盾
+  const showLegacyConflict = Boolean(isLegacyConflict && hasDirPickerPatch);
+  const isBrowseEnabled = Boolean(!isLegacyConflict && (dirPicker.runtimeActive || (!isLegacyUnsupported && dirPicker.patchEnabled)));
   const fieldLabelStyle = {
     fontSize: '12px',
     fontWeight: '600',
@@ -208,10 +213,18 @@ export function ProxyConfigCard({
         style={{
           ...fieldBoxStyle,
           marginTop: '4px',
-          border: isBrowseEnabled
+          border: showLegacyConflict
+            ? '1px solid rgba(239, 68, 68, 0.45)'
+            : dirPicker.restartRequired
+            ? '1px solid rgba(59, 130, 246, 0.4)'
+            : isBrowseEnabled
             ? '1px solid rgba(16, 185, 129, 0.3)'
             : '1px solid rgba(245, 158, 11, 0.35)',
-          background: isBrowseEnabled
+          background: showLegacyConflict
+            ? 'rgba(239, 68, 68, 0.08)'
+            : dirPicker.restartRequired
+            ? 'rgba(59, 130, 246, 0.08)'
+            : isBrowseEnabled
             ? 'rgba(16, 185, 129, 0.06)'
             : 'rgba(245, 158, 11, 0.08)',
         }}
@@ -230,18 +243,33 @@ export function ProxyConfigCard({
             style={{
               fontSize: '11px',
               fontWeight: '600',
-              color: isBrowseEnabled ? '#10b981' : '#f59e0b',
+              color: showLegacyConflict
+                ? '#ef4444'
+                : dirPicker.restartRequired
+                ? '#3b82f6'
+                : isBrowseEnabled
+                ? '#10b981'
+                : '#f59e0b',
             }}
           >
-            {dirPicker.restartRequired
-              ? t('dirPickerStatusPendingRestart', lang)
+            {showLegacyConflict
+              ? t('dirPickerStatusLegacyConflict', lang)
+              : dirPicker.restartRequired
+              ? t(
+                  isLegacyUnsupported
+                    ? 'dirPickerStatusCleanedPendingRestart'
+                    : 'dirPickerStatusPendingRestart',
+                  lang
+                )
               : isBrowseEnabled
               ? t('dirPickerStatusActive', lang)
               : t('dirPickerStatusNativeWarn', lang)}
           </span>
         </div>
 
-        <span style={fieldHintStyle}>{t('dirPickerSectionDesc', lang)}</span>
+        <span style={fieldHintStyle}>
+          {t(isLegacyUnsupported ? 'dirPickerSectionDescNewArch' : 'dirPickerSectionDesc', lang)}
+        </span>
 
         {dirPicker.patchFilePath ? (
           <div
@@ -267,7 +295,30 @@ export function ProxyConfigCard({
           }}
         >
           {typeof toggleDirectoryPicker === 'function' ? (
-            isBrowseEnabled ? (
+            isLegacyUnsupported ? (
+              hasDirPickerPatch ? (
+                <button
+                  type="button"
+                  disabled={isPatchingDirPicker}
+                  onClick={() => toggleDirectoryPicker(false)}
+                  style={{
+                    padding: '5px 12px',
+                    background: '#dc2626',
+                    border: 'none',
+                    color: '#ffffff',
+                    borderRadius: '6px',
+                    fontSize: '12px',
+                    fontWeight: '600',
+                    cursor: isPatchingDirPicker ? 'not-allowed' : 'pointer',
+                    opacity: isPatchingDirPicker ? 0.7 : 1,
+                  }}
+                >
+                  {isPatchingDirPicker
+                    ? t('dirPickerLegacyCleaningBtn', lang)
+                    : t('dirPickerLegacyCleanBtn', lang)}
+                </button>
+              ) : null
+            ) : hasDirPickerPatch ? (
               <button
                 type="button"
                 disabled={isPatchingDirPicker}
@@ -285,7 +336,7 @@ export function ProxyConfigCard({
               >
                 {t('dirPickerRestoreNativeBtn', lang)}
               </button>
-            ) : (
+            ) : !isBrowseEnabled ? (
               <button
                 type="button"
                 disabled={isPatchingDirPicker}
@@ -306,10 +357,10 @@ export function ProxyConfigCard({
                   ? t('dirPickerEnablingBtn', lang)
                   : t('dirPickerEnableBtn', lang)}
               </button>
-            )
+            ) : null
           ) : null}
 
-          {typeof copyText === 'function' && dirPicker.yamlSnippet ? (
+          {!isLegacyUnsupported && typeof copyText === 'function' && dirPicker.yamlSnippet ? (
             <button
               type="button"
               onClick={() => copyText(dirPicker.yamlSnippet, t('dirPickerCopiedYamlTip', lang))}

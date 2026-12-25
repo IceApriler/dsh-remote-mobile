@@ -69,6 +69,8 @@ export function TailscaleMobileSection(props) {
       runtimeActive: false,
       restartRequired: false,
       needsWarning: false,
+      legacyPatchUnsupported: false,
+      legacyPatchConflict: false,
       patchFilePath: '',
       yamlSnippet: '',
     },
@@ -183,6 +185,8 @@ export function TailscaleMobileSection(props) {
             runtimeActive: Boolean(dp.runtimeActive),
             restartRequired: Boolean(dp.restartRequired),
             needsWarning: Boolean(dp.needsWarning),
+            legacyPatchUnsupported: Boolean(dp.legacyPatchUnsupported),
+            legacyPatchConflict: Boolean(dp.legacyPatchConflict),
             patchFilePath: dp.patchFilePath || '',
             yamlSnippet: dp.yamlSnippet || '',
           },
@@ -675,7 +679,12 @@ export function TailscaleMobileSection(props) {
   };
 
   const toggleDirectoryPicker = (enable) => {
-    if (!enable) {
+    const isLegacyCleanup =
+      !enable &&
+      Boolean(
+        status.directoryPicker.legacyPatchConflict || status.directoryPicker.legacyPatchUnsupported
+      );
+    if (!enable && !isLegacyCleanup) {
       if (!confirm(t('dirPickerDisableConfirm', currentLang))) {
         return;
       }
@@ -694,17 +703,28 @@ export function TailscaleMobileSection(props) {
               runtimeActive: Boolean(dp.runtimeActive),
               restartRequired: Boolean(dp.restartRequired),
               needsWarning: Boolean(dp.needsWarning),
+              legacyPatchUnsupported: Boolean(dp.legacyPatchUnsupported),
+              legacyPatchConflict: Boolean(dp.legacyPatchConflict),
               patchFilePath: dp.patchFilePath || '',
               yamlSnippet: dp.yamlSnippet || '',
             },
           }));
+          setDirPickerBannerDismissed(false);
           refreshStatusOnly();
           showToast(
-            t(enable ? 'dirPickerEnabledToast' : 'dirPickerDisabledToast', currentLang),
+            t(
+              enable
+                ? 'dirPickerEnabledToast'
+                : isLegacyCleanup
+                ? 'dirPickerLegacyCleanedToast'
+                : 'dirPickerDisabledToast',
+              currentLang
+            ),
             'success',
             4500
           );
         } else {
+          refreshStatusOnly();
           showToast(
             (currentLang === 'en' ? 'Operation failed: ' : '操作失败：') + ((res && res.reason) || ''),
             'danger',
@@ -714,6 +734,7 @@ export function TailscaleMobileSection(props) {
       })
       .catch((err) => {
         setIsPatchingDirPicker(false);
+        refreshStatusOnly();
         showToast(
           (currentLang === 'en' ? 'Operation failed: ' : '操作失败：') + (err?.message || err),
           'danger',
@@ -1111,7 +1132,98 @@ export function TailscaleMobileSection(props) {
         </div>
       ) : null}
 
-      {/* 移动端添加工作区（目录选择器）受限醒目提醒横幅：未开启 browse 模式时在设置页顶部提醒并支持一键开启 */}
+      {/* 新版 DSH（≥ 0.2.3-alpha.3）检测到旧版目录选择器补丁残留时的最高优先级告警横幅（清理完待重启时交由下方重启横幅承接，避免双横幅重叠） */}
+      {!status.loading &&
+      status.directoryPicker.legacyPatchConflict &&
+      (status.directoryPicker.patchEnabled || status.directoryPicker.patchPartial) &&
+      !dirPickerBannerDismissed ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '10px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            border: '1px solid rgba(239, 68, 68, 0.5)',
+            background: 'rgba(239, 68, 68, 0.12)',
+          }}
+        >
+          <span style={{ fontSize: '16px', lineHeight: '20px' }}>🚨</span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div
+              style={{
+                fontSize: '13px',
+                fontWeight: '700',
+                marginBottom: '4px',
+                color: 'var(--dsw-alias-label-primary, inherit)',
+              }}
+            >
+              {t('dirPickerLegacyConflictBannerTitle', currentLang)}
+            </div>
+            <div
+              style={{
+                fontSize: '12px',
+                lineHeight: 1.6,
+                whiteSpace: 'pre-line',
+                color: 'var(--dsw-alias-label-secondary, inherit)',
+              }}
+            >
+              {t('dirPickerLegacyConflictBannerBody', currentLang)}
+            </div>
+            {(status.directoryPicker.patchEnabled || status.directoryPicker.patchPartial) ? (
+              <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  disabled={isPatchingDirPicker}
+                  onClick={() => toggleDirectoryPicker(false)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '6px 12px',
+                    fontSize: '12px',
+                    fontWeight: '600',
+                    borderRadius: '7px',
+                    cursor: isPatchingDirPicker ? 'not-allowed' : 'pointer',
+                    opacity: isPatchingDirPicker ? 0.7 : 1,
+                    border: 'none',
+                    background: '#dc2626',
+                    color: '#ffffff',
+                    boxShadow: '0 2px 6px rgba(220, 38, 38, 0.3)',
+                  }}
+                >
+                  {isPatchingDirPicker
+                    ? t('dirPickerLegacyCleaningBtn', currentLang)
+                    : t('dirPickerLegacyCleanBtn', currentLang)}
+                </button>
+              </div>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={() => setDirPickerBannerDismissed(true)}
+            title={t('dirPickerBannerDismiss', currentLang)}
+            style={{
+              flexShrink: 0,
+              width: '24px',
+              height: '24px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              border: 'none',
+              borderRadius: '6px',
+              cursor: 'pointer',
+              fontSize: '12px',
+              background: 'rgba(128, 128, 128, 0.15)',
+              color: 'var(--dsw-alias-label-secondary, inherit)',
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
+
+      {/* 移动端添加工作区（目录选择器）受限醒目提醒横幅：旧版支持一键写入，新版（≥ 0.2.3-alpha.3）引导使用 trustedHosts / direct */}
       {!status.loading && status.directoryPicker.needsWarning && !dirPickerBannerDismissed ? (
         <div
           style={{
@@ -1144,58 +1256,65 @@ export function TailscaleMobileSection(props) {
                 color: 'var(--dsw-alias-label-secondary, inherit)',
               }}
             >
-              {t('dirPickerBannerBody', currentLang)}
+              {t(
+                status.directoryPicker.legacyPatchUnsupported
+                  ? 'dirPickerNewArchBannerBody'
+                  : 'dirPickerBannerBody',
+                currentLang
+              )}
             </div>
-            <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                disabled={isPatchingDirPicker}
-                onClick={() => toggleDirectoryPicker(true)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '6px 12px',
-                  fontSize: '12px',
-                  fontWeight: '600',
-                  borderRadius: '7px',
-                  cursor: isPatchingDirPicker ? 'not-allowed' : 'pointer',
-                  opacity: isPatchingDirPicker ? 0.7 : 1,
-                  border: 'none',
-                  background: '#2563eb',
-                  color: '#ffffff',
-                  boxShadow: '0 2px 6px rgba(37, 99, 235, 0.3)',
-                }}
-              >
-                {isPatchingDirPicker
-                  ? t('dirPickerEnablingBtn', currentLang)
-                  : t('dirPickerEnableBtn', currentLang)}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const yaml = status.directoryPicker.yamlSnippet || '';
-                  if (yaml) {
-                    copyText(yaml, t('dirPickerCopiedYamlTip', currentLang));
-                  }
-                }}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '5px 10px',
-                  fontSize: '12px',
-                  fontWeight: '600',
-                  borderRadius: '7px',
-                  cursor: 'pointer',
-                  border: '1px solid rgba(245, 158, 11, 0.55)',
-                  background: 'rgba(245, 158, 11, 0.18)',
-                  color: 'var(--dsw-alias-label-primary, inherit)',
-                }}
-              >
-                {t('dirPickerCopyYamlBtn', currentLang)}
-              </button>
-            </div>
+            {!status.directoryPicker.legacyPatchUnsupported ? (
+              <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  disabled={isPatchingDirPicker}
+                  onClick={() => toggleDirectoryPicker(true)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '6px 12px',
+                    fontSize: '12px',
+                    fontWeight: '600',
+                    borderRadius: '7px',
+                    cursor: isPatchingDirPicker ? 'not-allowed' : 'pointer',
+                    opacity: isPatchingDirPicker ? 0.7 : 1,
+                    border: 'none',
+                    background: '#2563eb',
+                    color: '#ffffff',
+                    boxShadow: '0 2px 6px rgba(37, 99, 235, 0.3)',
+                  }}
+                >
+                  {isPatchingDirPicker
+                    ? t('dirPickerEnablingBtn', currentLang)
+                    : t('dirPickerEnableBtn', currentLang)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const yaml = status.directoryPicker.yamlSnippet || '';
+                    if (yaml) {
+                      copyText(yaml, t('dirPickerCopiedYamlTip', currentLang));
+                    }
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '5px 10px',
+                    fontSize: '12px',
+                    fontWeight: '600',
+                    borderRadius: '7px',
+                    cursor: 'pointer',
+                    border: '1px solid rgba(245, 158, 11, 0.55)',
+                    background: 'rgba(245, 158, 11, 0.18)',
+                    color: 'var(--dsw-alias-label-primary, inherit)',
+                  }}
+                >
+                  {t('dirPickerCopyYamlBtn', currentLang)}
+                </button>
+              </div>
+            ) : null}
           </div>
           <button
             type="button"
@@ -1221,10 +1340,13 @@ export function TailscaleMobileSection(props) {
         </div>
       ) : null}
 
-      {/* 目录选择器已写入但待重启生效的提示横幅 */}
+      {/* 目录选择器配置变更但待重启生效的提示横幅（兼容旧版写入与新版清理旧补丁两种场景） */}
       {!status.loading &&
-      status.directoryPicker.patchEnabled &&
       status.directoryPicker.restartRequired &&
+      (status.directoryPicker.patchEnabled ||
+        (status.directoryPicker.legacyPatchUnsupported &&
+          !status.directoryPicker.patchEnabled &&
+          !status.directoryPicker.patchPartial)) &&
       !dirPickerBannerDismissed ? (
         <div
           style={{
@@ -1247,7 +1369,12 @@ export function TailscaleMobileSection(props) {
                 color: 'var(--dsw-alias-label-primary, inherit)',
               }}
             >
-              {t('dirPickerRestartBannerTitle', currentLang)}
+              {t(
+                status.directoryPicker.legacyPatchUnsupported
+                  ? 'dirPickerLegacyRestartBannerTitle'
+                  : 'dirPickerRestartBannerTitle',
+                currentLang
+              )}
             </div>
             <div
               style={{
@@ -1256,9 +1383,15 @@ export function TailscaleMobileSection(props) {
                 color: 'var(--dsw-alias-label-secondary, inherit)',
               }}
             >
-              {t('dirPickerRestartBannerBody', currentLang, {
-                path: status.directoryPicker.patchFilePath || '~/.dsh/profiles/web/cordis.patch.yml',
-              })}
+              {t(
+                status.directoryPicker.legacyPatchUnsupported
+                  ? 'dirPickerLegacyRestartBannerBody'
+                  : 'dirPickerRestartBannerBody',
+                currentLang,
+                {
+                  path: status.directoryPicker.patchFilePath || '~/.dsh/profiles/web/cordis.patch.yml',
+                }
+              )}
             </div>
           </div>
           <button

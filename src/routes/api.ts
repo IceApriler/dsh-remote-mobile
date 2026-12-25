@@ -710,11 +710,21 @@ export function createRoutes(
               runtimeActive: result.runtimeActive,
               restartRequired: result.restartRequired,
               needsWarning: result.needsWarning,
+              legacyPatchUnsupported: result.legacyPatchUnsupported,
+              legacyPatchConflict: result.legacyPatchConflict,
               patchFilePath: result.patchFilePath,
               yamlSnippet: result.yamlSnippet,
             },
           })
         } catch (err: any) {
+          if (err?.code === 'LEGACY_PATCH_UNSUPPORTED') {
+            return jsonResponse(res, 409, {
+              success: false,
+              code: 'LEGACY_PATCH_UNSUPPORTED',
+              reason: err.message,
+              directoryPicker: getDirectoryPickerStatus(routeOptions?.patchFilePath),
+            })
+          }
           return jsonResponse(res, 500, {
             success: false,
             reason: err?.message || '写入 cordis.patch.yml 失败',

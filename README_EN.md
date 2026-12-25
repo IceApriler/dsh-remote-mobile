@@ -716,7 +716,23 @@ Steps:
    - **Note**: If you already configured a Tailscale MagicDNS or reverse-proxy domain in **DSH's own `connection.trustedHosts`** (or via `--trusted-host`), DSH resolves to `browse` automatically and **no directory-picker patch is needed**. Conversely, adding a domain only in this plugin's trusted-hosts setting affects the Host fence and does not change DSH's boot-time picker resolution.
 3. **The secure proxy makes remote requests look local**: this plugin keeps the DSH core on `127.0.0.1:3080` and serves remote clients through the `0.0.0.0:3081` secure proxy. When a phone reaches 3081 over Tailscale without a remote host configured in DSH's `connection.trustedHosts`, auto assumes the operator is sitting at the PC and opens the native chooser there. The phone cannot render that host-side window and simply waits.
 
-**Fix (One-click in Web UI recommended, or manual configuration)**:
+**Fix (choose based on your DSH version)**:
+
+#### For DSH `≥ 0.2.3-alpha.3` (Recommended — do NOT apply the legacy patch)
+
+> **⚠️ Important Compatibility Warning**: Starting from DSH `0.2.3-alpha.3`, both `ui-directory-picker-browse` and `ui-directory-picker-native` are always-registered Component Factories in the web-app bundle and **no longer claim `ui-workspace`'s directory-flow slots**; instead, the browser half of `directory-picker` (auto) claims those slots. **Do NOT disable `directory-picker` with the legacy YAML snippet below on DSH `≥ 0.2.3-alpha.3`**, or the **Create/Add Workspace entry will disappear**.
+
+Use any of the official host facts so `auto` resolves to `browse` (in-app directory browser) automatically:
+
+1. **Declare a non-loopback trusted host in DSH itself (Recommended)**: start DSH with `--trusted-host <authority>` (**accepts LAN IP, Tailscale IP, Tailscale MagicDNS, or reverse-proxy domain**, e.g. `dsh web --no-open --trusted-host 192.168.1.10` or `--trusted-host my-pc.tailnet.ts.net`), or add it to DSH's own `connection.trustedHosts` and restart DSH;
+2. **Bind a non-loopback interface**: switch this plugin to `direct` mode bound to a specific non-loopback NIC IP;
+3. **Launch over SSH**, or run on a headless Linux host without a display/chooser binary.
+
+> **Upgrading from an older DSH version**: If your `cordis.patch.yml` still contains the legacy patch that disables `directory-picker`, upgrading to DSH `≥ 0.2.3-alpha.3` will hide the Create/Add Workspace entry. Open **Settings -> Remote & Mobile Access** and click **"🧹 Clean Legacy Patch"** in the red warning banner (or inside the directory-picker section), or manually delete the block and its comments from `cordis.patch.yml`, then restart DSH.
+>
+> **Note on Host-only composition**: Keeping `directory-picker` disabled and mounting only `directory-picker-browse` (as mentioned in DSH's migration guide) only exposes `ctx.directoryPicker` on the Host and **does not provide any browser UI**, so it cannot fix mobile directory selection.
+
+#### For DSH `< 0.2.3-alpha.3` (Legacy Compatibility)
 
 - **Option 1 (One-click enable / restore in Web UI with automatic deduplication)**: Open DSH Web UI -> **Settings -> Remote & Mobile Access**, and click **"⚡ Enable In-App Directory Browser"** in the top reminder banner (or inside the "Mobile Workspace Directory Picker Mode" section of the Access tab). The plugin will safely write the patch into `~/.dsh/profiles/web/cordis.patch.yml` with strict deduplication. You can also click **"🔄 Restore PC Native Picker"** at any time to revert.
 - **Option 2 (Manual file edit)**: Pin the in-app `browse` picker. Append to `~/.dsh/profiles/web/cordis.patch.yml` (Windows: `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`):
@@ -731,7 +747,7 @@ Steps:
       name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
 ```
 
-> **Note**: In DSH's patch layer, `name` asserts an existing plugin name; it does not rename. Do not simply change `directory-picker`'s `name` to browse, or the patch will be skipped. Disable auto first, then use an id-less root `insert` to add the browse backend and browser UI.
+> **Note**: The snippet above applies **only to DSH `< 0.2.3-alpha.3`**. In DSH's patch layer, `name` asserts an existing plugin name; it does not rename. Do not simply change `directory-picker`'s `name` to browse, or the patch will be skipped. Disable auto first, then use an id-less root `insert` to add the browse backend and browser UI.
 
 Save the file. DSH with HMR usually reloads automatically; otherwise fully restart `dsh web`. Hard-refresh the phone page, then "Select folder" opens the in-app directory browser (breadcrumbs, directory list, create subdirectory); both phone and PC use the web picker.
 

@@ -25,6 +25,8 @@ export const HOST_DIRECTORY_PICKER_BROWSE_ID = 'directory-picker-browse'
 export const HOST_DIRECTORY_PICKER_BROWSE_PKG = '@deepseek-ai/dsh-host-directory-picker-browse'
 export const UI_DIRECTORY_PICKER_BROWSE_ID = 'ui-directory-picker-browse'
 export const UI_DIRECTORY_PICKER_BROWSE_PKG = '@deepseek-ai/dsh-client-ui-directory-picker-browse'
+export const UI_DIRECTORY_PICKER_NATIVE_ID = 'ui-directory-picker-native'
+export const UI_DIRECTORY_PICKER_NATIVE_PKG = '@deepseek-ai/dsh-client-ui-directory-picker-native'
 
 /** 标准可复制/可注入的 YAML 配置片段 */
 export const DIRECTORY_PICKER_YAML_SNIPPET = [
@@ -67,6 +69,10 @@ export interface DirectoryPickerRuntimeInspection {
   autoDisabledInRuntime?: boolean
   /** 运行时中 `ui-directory-picker-browse` 是否已激活（DSH 0.2.3+ web-app bundle 默认自带） */
   uiBrowseActive?: boolean
+  /** 运行时中 `ui-directory-picker-native` 是否已激活（DSH ≥ 0.2.3-alpha.3 与 browse 同时常驻注册为 Factory） */
+  uiNativeActive?: boolean
+  /** 是否处于 DSH ≥ 0.2.3-alpha.3 常驻双 Factory 架构（禁用 auto 会导致创建工作区入口消失） */
+  alwaysRegisteredFactory?: boolean
 }
 
 export interface DirectoryPickerStatus {
@@ -80,9 +86,13 @@ export interface DirectoryPickerStatus {
   restartRequired: boolean
   /** 当前是否需要向用户展示醒目提醒（回环核心且未开启 browse 时为 true） */
   needsWarning: boolean
+  /** 当前 DSH 运行在 ≥ 0.2.3-alpha.3 常驻 Factory 架构下，禁用 auto 的旧补丁不再适用 */
+  legacyPatchUnsupported: boolean
+  /** 在新版常驻 Factory 架构下检测到旧补丁残留或 auto 被禁用（会导致创建工作区入口消失） */
+  legacyPatchConflict: boolean
   /** 目标 cordis.patch.yml 的绝对路径 */
   patchFilePath: string
-  /** 标准可复制的 YAML 配置片段 */
+  /** 标准可复制的 YAML 配置片段（新版架构下返回空字符串以避免误用旧补丁） */
   yamlSnippet: string
 }
 
@@ -422,13 +432,14 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
       }
     } catch {}
 
-    // 2. 同步扫描 loader 条目（兼容旧版及识别 uiBrowseActive / autoActive / autoDisabledInRuntime）
+    // 2. 同步扫描 loader 条目（兼容旧版及识别 uiBrowseActive / uiNativeActive / autoActive / autoDisabledInRuntime）
     const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : undefined
     let sawPickerEntry = false
     let autoActive = false
     let autoDisabledInRuntime = false
     let hostBrowseActive = false
     let uiBrowseActive = false
+    let uiNativeActive = false
 
     if (loader && typeof loader.entries === 'function') {
       const entries = [...loader.entries()]
@@ -451,11 +462,33 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
             sawPickerEntry = true
             if (!disabled) uiBrowseActive = true
           }
+          if (id === UI_DIRECTORY_PICKER_NATIVE_ID || name === UI_DIRECTORY_PICKER_NATIVE_PKG) {
+            sawPickerEntry = true
+            if (!disabled) uiNativeActive = true
+          }
         } catch {}
       }
     }
 
-    // 3. 若能读取到真实能力声明，以能力声明为准
+    // DSH ≥ 0.2.3-alpha.3 中 ui-directory-picker-browse 与 ui-directory-picker-native 同时作为常驻 Factory 注册，
+    // 均不再占用 ui-workspace 的 directoryFlow slot，改由 directory-picker (auto) 的浏览器半部占用。
+    const alwaysRegisteredFactory = uiBrowseActive && uiNativeActive
+
+    // 3. 若处于新版常驻 Factory 架构且 auto 被禁用，即便 Host 端 directoryPicker-browse 仍声明 capability.kind === 'browse'，
+    //    浏览器端 4 个 directoryFlow slot 也会全部空置（创建工作区入口消失），绝不能误报 browseActive: true。
+    if (alwaysRegisteredFactory && autoDisabledInRuntime) {
+      return {
+        detected: true,
+        browseActive: false,
+        autoActive,
+        autoDisabledInRuntime,
+        uiBrowseActive,
+        uiNativeActive,
+        alwaysRegisteredFactory,
+      }
+    }
+
+    // 4. 若能读取到真实能力声明，以能力声明为准
     if (capabilityKind === 'browse') {
       return {
         detected: true,
@@ -463,6 +496,8 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
         autoActive,
         autoDisabledInRuntime,
         uiBrowseActive,
+        uiNativeActive,
+        alwaysRegisteredFactory,
       }
     }
     if (capabilityKind === 'native') {
@@ -472,10 +507,12 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
         autoActive,
         autoDisabledInRuntime,
         uiBrowseActive,
+        uiNativeActive,
+        alwaysRegisteredFactory,
       }
     }
 
-    // 4. 若无能力服务，检查 connection.allowsRemoteAuthorities（DSH 0.2.3+ auto 据此解析为 browse）
+    // 5. 若无能力服务，检查 connection.allowsRemoteAuthorities（DSH 0.2.3+ auto 据此解析为 browse）
     let allowsRemoteAuthorities = false
     try {
       const conn = typeof ctx?.get === 'function' ? ctx.get('connection') : undefined
@@ -500,6 +537,8 @@ export function inspectRuntimeDirectoryPicker(ctx: any = boundCtx): DirectoryPic
       autoActive,
       autoDisabledInRuntime,
       uiBrowseActive,
+      uiNativeActive,
+      alwaysRegisteredFactory,
     }
   } catch {
     return { detected: false, browseActive: false, autoActive: false }
@@ -768,21 +807,31 @@ export function getDirectoryPickerStatus(customPatchPath?: string): DirectoryPic
   const patchEnabled = uiBrowseBuiltIn
     ? patchInfo.autoDisabled && patchInfo.hostBrowseInserted
     : patchInfo.configured
-  const patchPartial = !patchEnabled && (patchInfo.autoDisabled || patchInfo.hostBrowseInserted || patchInfo.uiBrowseInserted)
+  const hasAnyPatchEntry = patchInfo.autoDisabled || patchInfo.hostBrowseInserted || patchInfo.uiBrowseInserted
+  const patchPartial = !patchEnabled && hasAnyPatchEntry
+
+  // DSH ≥ 0.2.3-alpha.3 中双 surface 均为常驻 Factory，禁用 directory-picker 会导致创建工作区入口消失
+  const legacyPatchUnsupported = Boolean(runtimeInfo.detected && runtimeInfo.alwaysRegisteredFactory)
+  const legacyPatchConflict =
+    legacyPatchUnsupported && (hasAnyPatchEntry || Boolean(runtimeInfo.autoDisabledInRuntime))
 
   // 若运行时可探测到目录选择器状态，则以运行时实际状态为准；否则以配置文件状态为准
   const runtimeActive = runtimeInfo.detected ? runtimeInfo.browseActive : patchEnabled
   // 仅当配置文件与运行时状态真实不一致时才提示需要重启：
-  // 1. 已写入补丁（patchEnabled）但运行时仍未切到 browse；
-  // 2. 已移除补丁（!patchEnabled）且当前运行时是由补丁禁用 auto 换上的 browse（autoDisabledInRuntime）。
+  // 1. 旧版下已写入补丁（patchEnabled）但运行时仍未切到 browse；
+  // 2. 旧版下已移除补丁（!patchEnabled）且当前运行时是由补丁禁用 auto 换上的 browse（autoDisabledInRuntime）；
+  // 3. 新版下已清理旧补丁（!hasAnyPatchEntry）但当前进程中 auto 仍处于禁用状态（autoDisabledInRuntime）。
   // 若 DSH 自身已解析为 browse（未禁用 auto），则无需补丁也无需重启，restartRequired 为 false。
   const restartRequired = runtimeInfo.detected
-    ? (patchEnabled && !runtimeInfo.browseActive) ||
-      (!patchEnabled && runtimeInfo.browseActive && Boolean(runtimeInfo.autoDisabledInRuntime))
+    ? legacyPatchUnsupported
+      ? !hasAnyPatchEntry && Boolean(runtimeInfo.autoDisabledInRuntime)
+      : (patchEnabled && !runtimeInfo.browseActive) ||
+        (!patchEnabled && runtimeInfo.browseActive && Boolean(runtimeInfo.autoDisabledInRuntime))
     : false
 
-  // 当核心绑定在本地回环（如默认 proxy 模式）且既未在配置中开启 browse、运行时也未激活 browse 时，展示醒目提醒
-  const needsWarning = isLoopback && !patchEnabled && !runtimeActive
+  // 当核心绑定在本地回环（如默认 proxy 模式）且既未在配置中开启 browse、运行时也未激活 browse 时，展示醒目提醒；
+  // 若已命中新版旧补丁冲突（legacyPatchConflict），由前端优先展示高优清理横幅，避免双重告警叠加。
+  const needsWarning = !legacyPatchConflict && isLoopback && !patchEnabled && !runtimeActive
 
   return {
     patchEnabled,
@@ -790,8 +839,10 @@ export function getDirectoryPickerStatus(customPatchPath?: string): DirectoryPic
     runtimeActive,
     restartRequired,
     needsWarning,
+    legacyPatchUnsupported,
+    legacyPatchConflict,
     patchFilePath,
-    yamlSnippet: DIRECTORY_PICKER_YAML_SNIPPET,
+    yamlSnippet: legacyPatchUnsupported ? '' : DIRECTORY_PICKER_YAML_SNIPPET,
   }
 }
 
@@ -808,6 +859,14 @@ export function enableDirectoryPickerBrowse(customPatchPath?: string): Directory
   } catch {}
 
   const runtimeInfo = inspectRuntimeDirectoryPicker()
+  if (runtimeInfo.detected && runtimeInfo.alwaysRegisteredFactory) {
+    const err = new Error(
+      '当前 DSH（≥ 0.2.3-alpha.3）已改为常驻 Factory 目录选择器架构，禁用 directory-picker 的旧补丁会导致创建工作区入口消失，已阻止写入。请改用 DSH 自身的 --trusted-host / connection.trustedHosts（支持局域网 IP、Tailscale IP 或域名）或切换为 direct 模式。'
+    ) as Error & { code?: string }
+    err.code = 'LEGACY_PATCH_UNSUPPORTED'
+    throw err
+  }
+
   const patchInfo = inspectDirectoryPickerPatchContent(rawContent)
   const skipUiBrowse = Boolean(runtimeInfo.detected && runtimeInfo.uiBrowseActive && !patchInfo.uiBrowseInserted)
 

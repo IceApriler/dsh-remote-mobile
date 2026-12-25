@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.4] - 2026-12-25
+
+### Fixed (适配 DSH ≥ 0.2.3-alpha.3 常驻 Factory 目录选择器架构，防止旧补丁导致创建工作区入口消失，fixes #19)
+
+- **常驻双 Factory 架构识别、消除“假绿灯”与旧补丁硬拦截（`src/bridge/directory-picker.ts`, `src/routes/api.ts`）**：
+  - `inspectRuntimeDirectoryPicker()` 新增 `ui-directory-picker-native` 扫描，以 `ui-directory-picker-browse` 与 `ui-directory-picker-native` 同时常驻激活精准识别 DSH `≥ 0.2.3-alpha.3` 新架构（`alwaysRegisteredFactory`）；
+  - 修复新版架构下残留旧补丁的“假绿灯”误判：当 `auto` 被禁用时，即便 Host 端 `directory-picker-browse` 仍返回 `capability.kind === 'browse'`，也强制判定 `runtimeActive: false` 并标记 `legacyPatchConflict: true`；
+  - `getDirectoryPickerStatus()` 新增 `legacyPatchUnsupported` 与 `legacyPatchConflict` 字段，新版架构下置空 `yamlSnippet` 防止误复制旧片段；
+  - `enableDirectoryPickerBrowse()` 与 `POST /api/remote-mobile/directory-picker` 在新版架构下阻止写入禁用 `directory-picker` 的旧补丁并返回 HTTP `409`（`LEGACY_PATCH_UNSUPPORTED`）。
+- **设置页高优冲突告警、一键清理与新版指引（`src/client/components/MainSection.jsx`, `src/client/components/ProxyConfigCard.jsx`, `src/client/i18n.js`）**：
+  - 新版 DSH 检测到 `cordis.patch.yml` 中残留旧补丁时，顶部与接入卡片展示红色高优告警及 **「🧹 一键清理旧补丁」** 按钮，清理后自动切换为蓝色待重启恢复提示（避免双横幅重叠）；
+  - 新版无补丁且处于 `native` 模式时，不再展示写入旧补丁按钮，改为引导通过 DSH `--trusted-host <局域网IP / Tailscale IP / 域名>`、`connection.trustedHosts` 或 `direct` 模式让官方 `auto` 自动启用网页目录选择器；
+  - 修正接入卡片按钮显示条件：仅在存在补丁时渲染“清理/恢复”按钮，避免 DSH 原生解析为 `browse` 时展示无效按钮；DSH `< 0.2.3-alpha.3` 完整保留原有一键体验。
+- **文档与回归测试（`README.md`, `README_EN.md`, `test/directory-picker.test.js`）**：
+  - 更新中英文 README Q12，按 DSH `≥ 0.2.3-alpha.3` 与 `< 0.2.3-alpha.3` 分开说明，明确新版警告、升级迁移清理步骤与 Host-only 组合限制；
+  - 新增 Issue #19 专项回归测试，覆盖新架构识别、409 拦截、假绿灯消除、一键清理与新版正常 `browse` 判定。
+
+---
+
 ## [1.12.3] - 2026-12-21
 
 ### Fixed (修复 Desktop 认证抢占 403、写接口 GET-CSRF 风险与 SSE 代理断连泄漏)

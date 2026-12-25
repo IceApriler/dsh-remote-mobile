@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { writeFileSync, readFileSync, rmSync } from 'node:fs'
 import {
+  DIRECTORY_PICKER_YAML_SNIPPET,
   inspectDirectoryPickerPatchContent,
   applyDirectoryPickerBrowsePatch,
   removeDirectoryPickerBrowsePatch,
@@ -385,6 +386,130 @@ test('目录选择器（directory-picker）检测与幂等去重补丁测试', a
     assert.equal(resDisable.json.directoryPicker.patchEnabled, false)
     assert.ok(readFileSync(tmpFile, 'utf8').includes('dsh-remote-mobile'))
 
+    rmSync(tmpFile, { force: true })
+  })
+
+  await t.test('Issue #19：DSH ≥ 0.2.3-alpha.3 常驻双 Factory 架构下阻止写入旧补丁、消除假绿灯并支持一键清理', async () => {
+    const tmpFile = `/tmp/dsh-dir-picker-issue19-${Date.now()}.yml`
+    const baseContent = "- insert:\n    - id: remote-mobile\n      name: 'dsh-remote-mobile'\n"
+    writeFileSync(tmpFile, baseContent, 'utf8')
+
+    // 1. 新版常驻双 Factory + auto 解析为 native（无旧补丁）
+    const mockNewArchNative = {
+      get(name) {
+        if (name === 'directoryPicker') return { capability: () => ({ kind: 'native' }) }
+        if (name === 'loader') {
+          return {
+            entries: () => [
+              { id: 'directory-picker', options: { name: '@deepseek-ai/dsh-host-directory-picker-auto' }, disabled: false },
+              { id: 'ui-directory-picker-browse', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-browse' }, disabled: false },
+              { id: 'ui-directory-picker-native', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-native' }, disabled: false },
+            ],
+          }
+        }
+        return undefined
+      },
+    }
+    bindDirectoryPickerRuntime(mockNewArchNative, () => true)
+    const statusNative = getDirectoryPickerStatus(tmpFile)
+    assert.equal(statusNative.legacyPatchUnsupported, true)
+    assert.equal(statusNative.legacyPatchConflict, false)
+    assert.equal(statusNative.runtimeActive, false)
+    assert.equal(statusNative.needsWarning, true)
+    assert.equal(statusNative.yamlSnippet, '')
+
+    // 2. 新版下通过 POST 尝试写入旧补丁 -> 必须返回 409 且不修改配置文件
+    const store = new SessionStore({ devicesFile: `/tmp/dsh-dp19-devices-${Date.now()}.json` })
+    const routes = createRoutes(store, undefined, { patchFilePath: tmpFile })
+    const dpRoute = routes.find((r) => r.path === '/api/remote-mobile/directory-picker')
+    const callRoute = async (body) => {
+      const req = new EventEmitter()
+      req.method = 'POST'
+      req.headers = {}
+      let status = 200
+      let raw = ''
+      const res = {
+        writeHead(code) { status = code },
+        end(chunk) { if (chunk) raw += chunk },
+      }
+      process.nextTick(() => {
+        req.emit('data', Buffer.from(JSON.stringify(body)))
+        req.emit('end')
+      })
+      await dpRoute.handler(req, res)
+      return { status, json: JSON.parse(raw) }
+    }
+
+    const blocked = await callRoute({ enabled: true })
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.json.success, false)
+    assert.equal(blocked.json.code, 'LEGACY_PATCH_UNSUPPORTED')
+    assert.equal(readFileSync(tmpFile, 'utf8'), baseContent)
+
+    // 3. 新版下存在旧补丁残留且 auto 被禁用：即便 Host 端 directoryPicker.capability().kind === 'browse'，
+    //    也绝不能误报“假绿灯”，必须标记 legacyPatchConflict: true 且 runtimeActive: false
+    writeFileSync(tmpFile, `${baseContent}\n${DIRECTORY_PICKER_YAML_SNIPPET}\n`, 'utf8')
+    const mockNewArchLegacyConflict = {
+      get(name) {
+        if (name === 'directoryPicker') return { capability: () => ({ kind: 'browse' }) }
+        if (name === 'loader') {
+          return {
+            entries: () => [
+              { id: 'directory-picker', options: { name: '@deepseek-ai/dsh-host-directory-picker-auto' }, disabled: true },
+              { id: 'directory-picker-browse', options: { name: '@deepseek-ai/dsh-host-directory-picker-browse' }, disabled: false },
+              { id: 'ui-directory-picker-browse', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-browse' }, disabled: false },
+              { id: 'ui-directory-picker-native', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-native' }, disabled: false },
+            ],
+          }
+        }
+        return undefined
+      },
+    }
+    bindDirectoryPickerRuntime(mockNewArchLegacyConflict, () => true)
+    const statusConflict = getDirectoryPickerStatus(tmpFile)
+    assert.equal(statusConflict.legacyPatchUnsupported, true)
+    assert.equal(statusConflict.legacyPatchConflict, true)
+    assert.equal(statusConflict.runtimeActive, false)
+    assert.equal(statusConflict.needsWarning, false)
+
+    // 4. 一键清理旧补丁：成功移除补丁及注释，因当前进程 auto 仍处于禁用态故 restartRequired 为 true
+    const cleaned = await callRoute({ enabled: false })
+    assert.equal(cleaned.status, 200)
+    assert.equal(cleaned.json.success, true)
+    assert.equal(cleaned.json.changed, true)
+    assert.equal(cleaned.json.directoryPicker.patchEnabled, false)
+    assert.equal(cleaned.json.directoryPicker.patchPartial, false)
+    assert.equal(cleaned.json.directoryPicker.restartRequired, true)
+    const cleanedContent = readFileSync(tmpFile, 'utf8')
+    assert.ok(!cleanedContent.includes('directory-picker'))
+    assert.ok(!cleanedContent.includes('远程手机访问时固定使用应用内目录浏览器'))
+    assert.ok(cleanedContent.includes('dsh-remote-mobile'))
+
+    // 5. 新版下通过 trustedHosts 解析为 browse 且无旧补丁：完全正常绿灯
+    const mockNewArchBrowseOk = {
+      get(name) {
+        if (name === 'directoryPicker') return { capability: () => ({ kind: 'browse' }) }
+        if (name === 'loader') {
+          return {
+            entries: () => [
+              { id: 'directory-picker', options: { name: '@deepseek-ai/dsh-host-directory-picker-auto' }, disabled: false },
+              { id: 'ui-directory-picker-browse', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-browse' }, disabled: false },
+              { id: 'ui-directory-picker-native', options: { name: '@deepseek-ai/dsh-client-ui-directory-picker-native' }, disabled: false },
+            ],
+          }
+        }
+        return undefined
+      },
+    }
+    bindDirectoryPickerRuntime(mockNewArchBrowseOk, () => true)
+    const statusOk = getDirectoryPickerStatus(tmpFile)
+    assert.equal(statusOk.legacyPatchUnsupported, true)
+    assert.equal(statusOk.legacyPatchConflict, false)
+    assert.equal(statusOk.runtimeActive, true)
+    assert.equal(statusOk.needsWarning, false)
+    assert.equal(statusOk.restartRequired, false)
+
+    bindDirectoryPickerRuntime(null, () => true)
     rmSync(tmpFile, { force: true })
   })
 })
